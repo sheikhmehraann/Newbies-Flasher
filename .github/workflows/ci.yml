@@ -19,16 +19,34 @@ permissions:
   contents: write
 
 jobs:
-  build-and-test:
-    name: Build, Test, and Verify ARM64 Flasher
+  verify:
+    name: Verify Repo, Clippy, Tests, Static Builds, and QEMU ARM64
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify repository cleanliness
+        run: |
+          set -euo pipefail
+          test ! -d scripts
+          test ! -d template
+          test -z "$(find . -maxdepth 3 \( -name '*.py' -o -name '*.sh' \) -not -path './.git/*')"
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          for p in list(pathlib.Path("crates").rglob("*.rs")) + list(pathlib.Path(".github/workflows").rglob("*.yml")):
+              txt = p.read_text(encoding="utf-8")
+              if any(ord(c) > 0x2600 for c in txt):
+                  bad.append(str(p))
+          if bad:
+              sys.exit(f"Non-ASCII symbols/emojis found in: {bad}")
+          print("Repository hygiene verified.")
+          PY
 
       - name: Install QEMU and Zig cross-compiler
         run: |
@@ -70,6 +88,9 @@ jobs:
           EOF
           sudo chmod 0755 /usr/local/bin/zig-cc-x64 /usr/local/bin/zig-cc-arm64 /usr/local/bin/zig-ar
 
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets --jobs "$(nproc)" -- -D warnings
+
       - name: Run workspace tests
         run: cargo test --workspace --jobs "$(nproc)" -- --nocapture
 
@@ -87,17 +108,19 @@ jobs:
 
           mkdir -p bin assets/META-INF/com/google/android
           cp -f target/aarch64-unknown-linux-musl/release/update-binary assets/META-INF/com/google/android/update-binary
-          cp -f target/x86_64-unknown-linux-musl/release/newbies-flasher bin/newbies-flasher
+          cp -f target/x86_64_unknown_linux_musl/release/newbies-flasher bin/newbies-flasher
           chmod 0755 bin/newbies-flasher assets/META-INF/com/google/android/update-binary
           file bin/newbies-flasher assets/META-INF/com/google/android/update-binary
+          file bin/newbies-flasher | grep -q "static"
+          file assets/META-INF/com/google/android/update-binary | grep -q "ARM aarch64.*statically linked"
           ./bin/newbies-flasher --version
 
-      - name: Deep E2E verification (CLI + QEMU ARM64 update-binary)
+      - name: Deep E2E verification (ZSTD + ZIP + Dual-Slot + QEMU ARM64)
         run: |
           set -euo pipefail
           WORK="/tmp/nf_e2e"
           rm -rf "$WORK"
-          mkdir -p "$WORK/imgs" "$WORK/out_zst" "$WORK/out_zip" "$WORK/exec_out"
+          mkdir -p "$WORK/imgs" "$WORK/out_zst" "$WORK/out_zip" "$WORK/out_both" "$WORK/exec_out"
 
           python3 - "$WORK" <<'PY'
           import pathlib, struct, sys
@@ -116,29 +139,22 @@ jobs:
           (imgs / "tr_product.img").write_bytes(b"\x77" * 8192)
           PY
 
-          ./bin/newbies-flasher build \
-            --work-dir "$WORK/imgs" \
-            --output "$WORK/out_zst" \
-            --device "Infinix GT 20 Pro" \
-            --codename "X6871" \
-            --version "16.3.0.155SP22(IN009PF001AZ)" \
-            --zst-level 3 \
-            --zip-level 0
+          ./bin/newbies-flasher build --work-dir "$WORK/imgs" --output "$WORK/out_zst" \
+            --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 --zip-level 0
+
+          ./bin/newbies-flasher build --work-dir "$WORK/imgs" --output "$WORK/out_zip" \
+            --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 0 --zip-level 6
+
+          ./bin/newbies-flasher build --work-dir "$WORK/imgs" --output "$WORK/out_both" \
+            --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 --zip-level 6
 
           ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          test -f "$ZST_ZIP"
-
-          ./bin/newbies-flasher build \
-            --work-dir "$WORK/imgs" \
-            --output "$WORK/out_zip" \
-            --device "Infinix GT 20 Pro" \
-            --codename "X6871" \
-            --version "16.3.0.155SP22(IN009PF001AZ)" \
-            --zst-level 0 \
-            --zip-level 6
-
           ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          test -f "$ZIP_ZIP"
+          BOTH_ZIP="$WORK/out_both/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          test -f "$ZST_ZIP" && test -f "$ZIP_ZIP" && test -f "$BOTH_ZIP"
 
           ./bin/newbies-flasher extract "$ZST_ZIP" "$WORK/extracted_zst"
           test -f "$WORK/extracted_zst/boot.img.zst"
@@ -147,11 +163,10 @@ jobs:
           test ! -d "$WORK/extracted_zst/firmware"
           test ! -d "$WORK/extracted_zst/images"
 
-          python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" <<'PY'
+          python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" "$BOTH_ZIP" <<'PY'
           import gzip, hashlib, os, pathlib, shutil, struct, subprocess, sys, zipfile
           work = pathlib.Path(sys.argv[1])
-          zst_zip = pathlib.Path(sys.argv[2])
-          zip_zip = pathlib.Path(sys.argv[3])
+          zst_zip, zip_zip, both_zip = map(pathlib.Path, sys.argv[2:5])
           out_dir = work / "exec_out"
           qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
           assert qemu, "qemu-aarch64 not found"
@@ -159,18 +174,22 @@ jobs:
           with zipfile.ZipFile(zst_zip) as z:
               names = z.namelist()
               assert not any(n.startswith(("firmware/", "images/")) for n in names), names
-              assert "boot.img.zst" in names and "logo.img.zst" in names and "system.img.zst" in names
+              assert {"boot.img.zst", "vbmeta.img.zst", "logo.img.zst", "system.img.zst", "tr_product.img.zst"}.issubset(names)
               script_txt = z.read("META-INF/com/google/android/updater-script").decode()
-              assert "/dev/block/by-name/boot_a" in script_txt and "/dev/block/by-name/boot_b" in script_txt
-              assert "/dev/block/by-name/logo_a" in script_txt and "/dev/block/by-name/logo_b" in script_txt
+              for part in ("boot", "vbmeta", "logo"):
+                  assert f"/dev/block/by-name/{part}_a" in script_txt
+                  assert f"/dev/block/by-name/{part}_b" in script_txt
               boot_zst = z.read("boot.img.zst")
               sys_zst = z.read("system.img.zst")
 
           with zipfile.ZipFile(zip_zip) as z:
               info = z.getinfo("boot.img")
-              assert info.compress_type == zipfile.ZIP_DEFLATED
-              assert info.compress_size < info.file_size
+              assert info.compress_type == zipfile.ZIP_DEFLATED and info.compress_size < info.file_size
               boot_raw = z.read("boot.img")
+
+          with zipfile.ZipFile(both_zip) as z:
+              assert z.getinfo("META-INF/com/google/android/updater-script").compress_type == zipfile.ZIP_DEFLATED
+              assert "boot.img.zst" in z.namelist()
 
           blk = 4096
           sp = bytearray()
