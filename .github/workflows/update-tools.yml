@@ -10,6 +10,7 @@ jobs:
   update-tools:
     name: Build & Test Static Rust Binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -17,9 +18,8 @@ jobs:
       - name: Install cross-compile & QEMU test dependencies
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            cmake ninja-build pkg-config curl jq unzip
           sudo apt-get install -y -qq --no-install-recommends qemu-user || \
             sudo apt-get install -y -qq --no-install-recommends qemu-user-static
           python3 -m pip install --quiet --break-system-packages ziglang
