@@ -8,7 +8,7 @@ GitHub Actions builder that takes a firmware archive link, extracts and converts
 
 1. Go to **Actions -> Build Flashable ZIP -> Run workflow**.
 2. Fill in the inputs:
-   - **IMGS.zip Link**: Direct link, Transsion FRBox share URL (`https://frbox.transsion.com/disk/s/...?pwd=...`), Gofile, Pixeldrain, Google Drive, MediaFire, Mega, Dropbox, or SourceForge URL.
+   - **IMGS.zip Link**: Direct link, Transsion FRBox share URL  Gofile, Pixeldrain, Google Drive, MediaFire, Mega, Dropbox, or SourceForge URL.
    - **Device Name**: Display name shown in recovery.
    - **Codename**: Device codename (comma-separated if multiple, e.g. `X6871` or `alioth,aliothin`).
    - **Version**: ROM or firmware version.
