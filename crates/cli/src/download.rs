@@ -30,7 +30,7 @@ fn verify_not_html(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fetch_with_aria2(url: &str, out_path: &Path, cookie: Option<&str>) -> Result<bool> {
+fn fetch_with_aria2(url: &str, out_path: &Path, cookie: Option<&str>, referer: Option<&str>) -> Result<bool> {
     if !has_cmd("aria2c") {
         return Ok(false);
     }
@@ -44,8 +44,11 @@ fn fetch_with_aria2(url: &str, out_path: &Path, cookie: Option<&str>) -> Result<
     cmd.args([
         "-x16",
         "-s16",
-        "-k1M",
+        "-j16",
+        "-k4M",
+        "--min-split-size=4M",
         "--file-allocation=none",
+        "--disable-ipv6=true",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
         "--max-tries=5",
@@ -60,13 +63,16 @@ fn fetch_with_aria2(url: &str, out_path: &Path, cookie: Option<&str>) -> Result<
     if let Some(c) = cookie {
         cmd.args(["--header", &format!("Cookie: {}", c)]);
     }
+    if let Some(r) = referer {
+        cmd.args(["--header", &format!("Referer: {}", r)]);
+    }
     cmd.arg(url);
 
     let status = cmd.status().context("failed to spawn aria2c")?;
     Ok(status.success() && out_path.exists() && out_path.metadata()?.len() > 0)
 }
 
-fn fetch_streaming(url: &str, out_path: &Path, cookie: Option<&str>) -> Result<()> {
+fn fetch_streaming(url: &str, out_path: &Path, cookie: Option<&str>, referer: Option<&str>) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(300))
@@ -74,6 +80,9 @@ fn fetch_streaming(url: &str, out_path: &Path, cookie: Option<&str>) -> Result<(
     let mut req = agent.get(url).set("User-Agent", UA);
     if let Some(c) = cookie {
         req = req.set("Cookie", c);
+    }
+    if let Some(r) = referer {
+        req = req.set("Referer", r);
     }
     let resp = req
         .call()
@@ -149,24 +158,25 @@ pub fn download_url(raw_url: &str, out_path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let (direct_url, cookie) = if frbox::is_frbox_url(raw_url) {
+    let (direct_url, cookie, referer) = if frbox::is_frbox_url(raw_url) {
         let resolved = frbox::resolve_largest_archive(raw_url)?;
         println!(
             "[download] FRBox resolved {} ({:.2} MiB)",
             resolved.name,
             resolved.size as f64 / (1024.0 * 1024.0)
         );
-        (resolved.download_url, None)
+        (resolved.download_url, None, Some(format!("{}/", resolved.origin)))
     } else if raw_url.contains("gofile.io/d/") {
         let (link, name, token) = gofile::resolve_download(raw_url)?;
         println!("[download] Gofile resolved {}", name);
-        (link, Some(format!("accountToken={}", token)))
+        (link, Some(format!("accountToken={}", token)), None)
     } else {
-        transform_host_url(raw_url)?
+        let (u, c) = transform_host_url(raw_url)?;
+        (u, c, None)
     };
 
-    if !fetch_with_aria2(&direct_url, out_path, cookie.as_deref())? {
-        fetch_streaming(&direct_url, out_path, cookie.as_deref())?;
+    if !fetch_with_aria2(&direct_url, out_path, cookie.as_deref(), referer.as_deref())? {
+        fetch_streaming(&direct_url, out_path, cookie.as_deref(), referer.as_deref())?;
     }
     verify_not_html(out_path)?;
     let size = out_path.metadata()?.len();
