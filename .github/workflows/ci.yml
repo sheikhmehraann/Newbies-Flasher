@@ -1,0 +1,259 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'crates/**'
+      - 'assets/META-INF/bin/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+    inputs:
+      commit_binaries:
+        description: Commit freshly compiled static binaries to main
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    name: Build, Test, and Verify ARM64 Flasher
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU and Zig cross-compiler
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user || \
+            sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          python3 -m pip install --quiet --break-system-packages ziglang
+
+          sudo tee /usr/local/bin/zig-cc-x64 >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --target=*) shift ;;
+              -target) shift 2 ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec python3 -m ziglang cc -target x86_64-linux-musl "${args[@]}"
+          EOF
+          sudo tee /usr/local/bin/zig-cc-arm64 >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --target=*) shift ;;
+              -target) shift 2 ;;
+              -Wl,--fix-cortex-a53-843419) shift ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec python3 -m ziglang cc -target aarch64-linux-musl "${args[@]}"
+          EOF
+          sudo tee /usr/local/bin/zig-ar >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          exec python3 -m ziglang ar "$@"
+          EOF
+          sudo chmod 0755 /usr/local/bin/zig-cc-x64 /usr/local/bin/zig-cc-arm64 /usr/local/bin/zig-ar
+
+      - name: Run workspace tests
+        run: cargo test --workspace --jobs "$(nproc)" -- --nocapture
+
+      - name: Compile static musl binaries (full CPU)
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          export CARGO_BUILD_JOBS="$(nproc)"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes -C linker=rust-lld -C linker-flavor=ld.lld --remap-path-prefix=${HOME}=/build"
+
+          CC_aarch64_unknown_linux_musl=zig-cc-arm64 AR_aarch64_unknown_linux_musl=zig-ar \
+            cargo build --release -p nf-flasher --target aarch64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=zig-cc-x64 AR_x86_64_unknown_linux_musl=zig-ar \
+            cargo build --release -p newbies-flasher --target x86_64-unknown-linux-musl
+
+          mkdir -p bin assets/META-INF/com/google/android
+          cp -f target/aarch64-unknown-linux-musl/release/update-binary assets/META-INF/com/google/android/update-binary
+          cp -f target/x86_64-unknown-linux-musl/release/newbies-flasher bin/newbies-flasher
+          chmod 0755 bin/newbies-flasher assets/META-INF/com/google/android/update-binary
+          file bin/newbies-flasher assets/META-INF/com/google/android/update-binary
+          ./bin/newbies-flasher --version
+
+      - name: Deep E2E verification (CLI + QEMU ARM64 update-binary)
+        run: |
+          set -euo pipefail
+          WORK="/tmp/nf_e2e"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/imgs" "$WORK/out_zst" "$WORK/out_zip" "$WORK/exec_out"
+
+          python3 - "$WORK" <<'PY'
+          import pathlib, struct, sys
+          work = pathlib.Path(sys.argv[1])
+          imgs = work / "imgs"
+          (imgs / "boot.img").write_bytes(b"ANDROID!" + b"\x11" * 4088)
+          (imgs / "vbmeta.img").write_bytes(b"AVB0" + b"\x22" * 4092)
+          (imgs / "logo.bin").write_bytes(b"\x88\x16\x88\x58" + b"\x33" * 4092)
+          (imgs / "userdata.img").write_bytes(b"\x99" * 4096)
+          blk = 4096
+          sp = bytearray()
+          sp += struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, blk, 2, 2, 0)
+          sp += struct.pack("<HHII", 0xCAC1, 0, 1, 12 + blk) + (b"\xAA" * blk)
+          sp += struct.pack("<HHII", 0xCAC2, 0, 1, 16) + struct.pack("<I", 0)
+          (imgs / "system.img").write_bytes(bytes(sp))
+          (imgs / "tr_product.img").write_bytes(b"\x77" * 8192)
+          PY
+
+          ./bin/newbies-flasher build \
+            --work-dir "$WORK/imgs" \
+            --output "$WORK/out_zst" \
+            --device "Infinix GT 20 Pro" \
+            --codename "X6871" \
+            --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 \
+            --zip-level 0
+
+          ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          test -f "$ZST_ZIP"
+
+          ./bin/newbies-flasher build \
+            --work-dir "$WORK/imgs" \
+            --output "$WORK/out_zip" \
+            --device "Infinix GT 20 Pro" \
+            --codename "X6871" \
+            --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 0 \
+            --zip-level 6
+
+          ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          test -f "$ZIP_ZIP"
+
+          ./bin/newbies-flasher extract "$ZST_ZIP" "$WORK/extracted_zst"
+          test -f "$WORK/extracted_zst/boot.img.zst"
+          test -f "$WORK/extracted_zst/logo.img.zst"
+          test -f "$WORK/extracted_zst/system.img.zst"
+          test ! -d "$WORK/extracted_zst/firmware"
+          test ! -d "$WORK/extracted_zst/images"
+
+          python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" <<'PY'
+          import gzip, hashlib, os, pathlib, shutil, struct, subprocess, sys, zipfile
+          work = pathlib.Path(sys.argv[1])
+          zst_zip = pathlib.Path(sys.argv[2])
+          zip_zip = pathlib.Path(sys.argv[3])
+          out_dir = work / "exec_out"
+          qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+          assert qemu, "qemu-aarch64 not found"
+
+          with zipfile.ZipFile(zst_zip) as z:
+              names = z.namelist()
+              assert not any(n.startswith(("firmware/", "images/")) for n in names), names
+              assert "boot.img.zst" in names and "logo.img.zst" in names and "system.img.zst" in names
+              script_txt = z.read("META-INF/com/google/android/updater-script").decode()
+              assert "/dev/block/by-name/boot_a" in script_txt and "/dev/block/by-name/boot_b" in script_txt
+              assert "/dev/block/by-name/logo_a" in script_txt and "/dev/block/by-name/logo_b" in script_txt
+              boot_zst = z.read("boot.img.zst")
+              sys_zst = z.read("system.img.zst")
+
+          with zipfile.ZipFile(zip_zip) as z:
+              info = z.getinfo("boot.img")
+              assert info.compress_type == zipfile.ZIP_DEFLATED
+              assert info.compress_size < info.file_size
+              boot_raw = z.read("boot.img")
+
+          blk = 4096
+          sp = bytearray()
+          sp += struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, blk, 3, 3, 0)
+          sp += struct.pack("<HHII", 0xCAC1, 0, 1, 12 + blk) + (b"\xBB" * blk)
+          sp += struct.pack("<HHII", 0xCAC2, 0, 1, 16) + struct.pack("<I", 0)
+          sp += struct.pack("<HHII", 0xCAC3, 0, 1, 12)
+          dirty_target = out_dir / "sparse_target.bin"
+          dirty_target.write_bytes(b"\xFF" * (blk * 3))
+
+          pkg = work / "qemu_pkg.zip"
+          boot_sha = hashlib.sha256(boot_raw).hexdigest()
+          boot_md5 = hashlib.md5(boot_raw).hexdigest()
+          gz_payload = gzip.compress(b"GZIP_OK" * 512)
+          var_ref = "$" + "{TEST_VAR}"
+          script = f"""
+          ui_print "QEMU ARM64 test start"
+          set TEST_VAR "verified"
+          ui_print "Var={var_ref}"
+          verify_md5sum "boot.img" "boot.md5"
+          verify_sha256 "boot.img" "{boot_sha}"
+          package_flash_partition "0" "boot.img.zst" "{out_dir}/boot_from_zst.img"
+          package_flash_partition "0" "boot.img.zst" "/dev/block/by-name/preloader_raw_a"
+          package_flash_partition "3" "boot.img" "{out_dir}/boot_from_raw.img"
+          package_flash_partition "0" "system.img.zst" "{out_dir}/system_raw.img"
+          package_flash_partition "1" "gz.img.gz" "{out_dir}/gz_out.bin"
+          package_flash_partition "2" "sparse.img" "{dirty_target}"
+          sync
+          ui_print "QEMU ARM64 test OK"
+          """.strip() + "\n"
+
+          with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as z:
+              z.writestr("META-INF/com/google/android/updater-script", script)
+              z.writestr("boot.img", boot_raw)
+              z.writestr("boot.img.zst", boot_zst, compress_type=zipfile.ZIP_STORED)
+              z.writestr("boot.md5", boot_md5 + "  boot.img\n")
+              z.writestr("system.img.zst", sys_zst, compress_type=zipfile.ZIP_STORED)
+              z.writestr("gz.img.gz", gz_payload, compress_type=zipfile.ZIP_STORED)
+              z.writestr("sparse.img", bytes(sp), compress_type=zipfile.ZIP_STORED)
+
+          r_fd, w_fd = os.pipe()
+          os.set_inheritable(w_fd, True)
+          proc = subprocess.Popen(
+              [qemu, "assets/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
+              pass_fds=(w_fd,),
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          os.close(w_fd)
+          ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
+          _, stderr = proc.communicate(timeout=60)
+          print(ui_out)
+          if stderr:
+              print("STDERR:", stderr)
+          assert proc.returncode == 0
+          assert "Var=verified" in ui_out
+          assert "Warning: block device /dev/block/by-name/preloader_raw_a not found, skipping" in ui_out
+          assert "QEMU ARM64 test OK" in ui_out
+          assert (out_dir / "boot_from_zst.img").read_bytes() == boot_raw
+          assert (out_dir / "boot_from_raw.img").read_bytes() == boot_raw
+          sys_raw = (out_dir / "system_raw.img").read_bytes()
+          assert len(sys_raw) == 8192 and sys_raw[:4096] == b"\xAA" * 4096 and sys_raw[4096:] == b"\x00" * 4096
+          assert (out_dir / "gz_out.bin").read_bytes() == b"GZIP_OK" * 512
+          sp_out = dirty_target.read_bytes()
+          assert sp_out[:4096] == b"\xBB" * 4096
+          assert sp_out[4096:8192] == b"\x00" * 4096
+          assert sp_out[8192:] == b"\xFF" * 4096
+          print("ALL NEWBIES-FLASHER E2E CHECKS PASSED")
+          PY
+
+          ./bin/newbies-flasher probe-gofile auto 3
+
+      - name: Commit compiled static binaries
+        if: github.event_name == 'push' || inputs.commit_binaries == true
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock bin/newbies-flasher assets/META-INF/com/google/android/update-binary
+          if git diff --cached --quiet; then
+            echo "Binaries already up to date."
+          else
+            git commit -m "chore: update compiled static Rust binaries"
+            git push
+          fi

@@ -1,9 +1,7 @@
-target/
-rapidflasher/target/
-nf-cli/target/
+/target/
 *.zip
 *.img
-*.img.zst
-.rf_stage.*
-__pycache__/
-*.pyc
+*.zst
+*.log
+.DS_Store
+Thumbs.db

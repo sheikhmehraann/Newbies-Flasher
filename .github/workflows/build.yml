@@ -1,0 +1,120 @@
+name: Build Flashable
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: Firmware archive URL (Direct, FRBox, Gofile, Pixeldrain, GDrive, MediaFire, Mega, Dropbox, SourceForge)
+        required: true
+        type: string
+      device:
+        description: Device display name
+        required: true
+        type: string
+      codename:
+        description: Device codename (comma-separated for multiple)
+        required: true
+        type: string
+      version:
+        description: Firmware version
+        required: true
+        type: string
+      zst_level:
+        description: ZSTD compression level (0 = raw, 1-22 = ZSTD)
+        required: false
+        default: '3'
+        type: string
+      zip_level:
+        description: ZIP compression level (0 = store, 1-9 = deflate)
+        required: false
+        default: '0'
+        type: string
+      vbmeta:
+        description: AVB vbmeta action
+        required: false
+        default: skip
+        type: choice
+        options:
+          - skip
+          - disable
+          - enable
+
+jobs:
+  build:
+    name: Build and Upload Flashable ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install transfer and extraction tools
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends aria2 p7zip-full
+
+      - name: Ensure CLI binary is executable
+        run: |
+          set -euo pipefail
+          chmod +x bin/newbies-flasher assets/META-INF/com/google/android/update-binary
+          ./bin/newbies-flasher --version
+
+      - name: Download firmware archive
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nf_work/raw
+          ./bin/newbies-flasher download "${{ inputs.archive_url }}" /tmp/nf_work/input.archive
+
+      - name: Extract firmware archive
+        run: |
+          set -euo pipefail
+          ./bin/newbies-flasher extract /tmp/nf_work/input.archive /tmp/nf_work/raw
+          rm -f /tmp/nf_work/input.archive
+
+      - name: Build flashable ZIP
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nf_work/out
+          OUT_ZIP=$(./bin/newbies-flasher build \
+            --work-dir /tmp/nf_work/raw \
+            --output /tmp/nf_work/out \
+            --device "${{ inputs.device }}" \
+            --codename "${{ inputs.codename }}" \
+            --version "${{ inputs.version }}" \
+            --zst-level "${{ inputs.zst_level }}" \
+            --zip-level "${{ inputs.zip_level }}" \
+            --vbmeta "${{ inputs.vbmeta }}" | tail -n 1)
+          echo "zip_path=${OUT_ZIP}" >> "$GITHUB_OUTPUT"
+          rm -rf /tmp/nf_work/raw
+          ls -lh "${OUT_ZIP}"
+
+      - name: Upload to Gofile
+        id: upload
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          ./bin/newbies-flasher upload "${{ steps.pack.outputs.zip_path }}"
+
+      - name: Write summary
+        run: |
+          {
+            echo "## Build Summary"
+            echo ""
+            echo "- Device: \`${{ inputs.device }}\` (\`${{ inputs.codename }}\`)"
+            echo "- Version: \`${{ inputs.version }}\`"
+            echo "- File: \`$(basename "${{ steps.pack.outputs.zip_path }}")\`"
+            echo "- ZSTD level: \`${{ inputs.zst_level }}\` / ZIP level: \`${{ inputs.zip_level }}\`"
+            echo "- Slots: both (_a and _b)"
+            echo "- Download: ${{ steps.upload.outputs.download_url }}"
+          } >> "$GITHUB_STEP_SUMMARY"
