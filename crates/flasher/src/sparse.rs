@@ -33,7 +33,11 @@ pub fn flash_sparse<R: Read>(reader: &mut R, target: &Path) -> Result<()> {
         reader.read_exact(&mut extra)?;
     }
 
-    let mut out = OpenOptions::new().write(true).create(true).open(target)?;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target)?;
     let mut buf = vec![0u8; IO_BUF];
 
     for _ in 0..total_chunks {
@@ -74,8 +78,8 @@ pub fn flash_sparse<R: Read>(reader: &mut R, target: &Path) -> Result<()> {
                 let mut pat = [0u8; 4];
                 reader.read_exact(&mut pat)?;
                 // Always write fill bytes explicitly, including 0, so dirty blocks are zeroed.
-                for chunk in buf.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&pat);
+                for chunk in buf.as_chunks_mut::<4>().0 {
+                    *chunk = pat;
                 }
                 let mut left = out_bytes;
                 while left > 0 {

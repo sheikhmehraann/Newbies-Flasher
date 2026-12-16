@@ -19,6 +19,7 @@ impl ThreadedWriter {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_DEPTH);

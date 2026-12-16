@@ -90,8 +90,8 @@ pub fn unsparse_file(src: &Path, dst: &Path) -> Result<u64> {
                 }
                 let mut pat = [0u8; 4];
                 reader.read_exact(&mut pat)?;
-                for chunk in buf.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&pat);
+                for chunk in buf.as_chunks_mut::<4>().0 {
+                    *chunk = pat;
                 }
                 let mut left = out_bytes;
                 while left > 0 {
