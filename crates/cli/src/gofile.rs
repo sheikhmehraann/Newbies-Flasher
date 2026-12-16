@@ -53,13 +53,13 @@ fn fetch_website_token() -> Result<String> {
         .into_string()?;
 
     for line in js.lines() {
-        if line.contains("wt") && line.contains('"') {
-            if let Some(tok) = line.split('"').nth(1)
-                && tok.len() >= 12
-                && tok.chars().all(|c| c.is_ascii_alphanumeric())
-            {
-                return Ok(tok.to_string());
-            }
+        if line.contains("wt")
+            && line.contains('"')
+            && let Some(tok) = line.split('"').nth(1)
+            && tok.len() >= 12
+            && tok.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Ok(tok.to_string());
         }
     }
 

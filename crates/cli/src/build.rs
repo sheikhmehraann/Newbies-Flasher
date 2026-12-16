@@ -304,7 +304,7 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
             .unwrap_or(usize::MAX);
         pa.cmp(&pb).then_with(|| a.0.cmp(&b.0))
     });
-    logical_list.sort_by(|a, b| b.2.cmp(&a.2));
+    logical_list.sort_by_key(|x| std::cmp::Reverse(x.2));
 
     let tmp_dir = tempfile::tempdir_in(&cfg.work_dir)
         .or_else(|_| tempfile::tempdir())
@@ -322,7 +322,7 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
                 small.push((name.clone(), path.clone(), sz));
             }
         }
-        large.sort_by(|a, b| b.2.cmp(&a.2));
+        large.sort_by_key(|x| std::cmp::Reverse(x.2));
 
         let small_out: Vec<(String, String, PathBuf)> = small
             .par_iter()
