@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use anyhow::{bail, Context, Result};
 use md5::{Digest, Md5};
+use sha2::{Digest as Sha2Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::recovery::RecoveryUI;
@@ -40,7 +41,46 @@ pub fn resolve_block_path(dest_path: &str) -> String {
         }
     }
 
+    // Fallback for slotted partitions when given an unslotted path on A/B devices (e.g., logo -> logo_a)
+    if !dest_path.ends_with("_a") && !dest_path.ends_with("_b") {
+        if let Ok(slot) = get_active_slot_suffix() {
+            if !slot.is_empty() {
+                for base in [dest_path].into_iter().chain(alt.as_deref()) {
+                    let slotted = format!("{}{}", base, slot);
+                    if Path::new(&slotted).exists() {
+                        return slotted;
+                    }
+                }
+            }
+        }
+    }
+
     dest_path.to_string()
+}
+
+fn is_critical_block_partition(dest_path: &str) -> bool {
+    if dest_path.starts_with("/dev/block/mapper/") {
+        return true;
+    }
+    let name = Path::new(dest_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let stem = name
+        .strip_suffix("_a")
+        .or_else(|| name.strip_suffix("_b"))
+        .unwrap_or(name);
+    matches!(
+        stem,
+        "boot"
+            | "init_boot"
+            | "vendor_boot"
+            | "dtbo"
+            | "vbmeta"
+            | "vbmeta_system"
+            | "vbmeta_vendor"
+            | "super"
+    )
 }
 
 pub fn verify_device(ui: &mut RecoveryUI, allowed_devices: &str) -> Result<()> {
@@ -58,6 +98,7 @@ pub fn verify_device(ui: &mut RecoveryUI, allowed_devices: &str) -> Result<()> {
         "ro.product.device",
         "ro.build.product",
         "ro.product.vendor.device",
+        "ro.product.odm.device",
         "ro.product.name",
     ];
 
@@ -128,6 +169,25 @@ pub fn package_extract_file(
     io::copy(&mut entry, &mut writer)?;
     writer.finish()?;
     Ok(())
+}
+
+pub fn package_extract_file_checked(
+    ui: &mut RecoveryUI,
+    archive: &mut ZipArchive<File>,
+    zip_path: &str,
+    dest_path: &str,
+) -> Result<()> {
+    if dest_path.starts_with("/dev/block/") {
+        let resolved = resolve_block_path(dest_path);
+        if !Path::new(&resolved).exists() && !is_critical_block_partition(&resolved) {
+            ui.ui_print(&format!(
+                "Warning: Block device {} not found, skipping",
+                resolved
+            ))?;
+            return Ok(());
+        }
+    }
+    package_extract_file(archive, zip_path, dest_path)
 }
 
 pub fn package_extract_targz(
@@ -456,4 +516,93 @@ pub fn verify_md5sum(
         bail!("{}", msg);
     }
     Ok(())
+}
+
+pub fn verify_sha256(
+    ui: &mut crate::recovery::RecoveryUI,
+    archive: &mut ZipArchive<File>,
+    file_path: &str,
+    expected_or_zip_path: &str,
+) -> Result<()> {
+    let expected = if expected_or_zip_path.len() == 64
+        && expected_or_zip_path.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        expected_or_zip_path.to_lowercase()
+    } else {
+        let mut raw = String::new();
+        let mut entry = archive
+            .by_name(expected_or_zip_path)
+            .with_context(|| format!("SHA256 file {} missing from ZIP", expected_or_zip_path))?;
+        entry.read_to_string(&mut raw)?;
+        raw.trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+    };
+
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        let msg = format!("Invalid expected SHA256 for {}", file_path);
+        let _ = ui.ui_print(&msg);
+        bail!("{}", msg);
+    }
+
+    let mut hasher = Sha256::new();
+    let mut entry = archive
+        .by_name(file_path)
+        .with_context(|| format!("Verification failed: {} not found in ZIP", file_path))?;
+    let mut buffer = vec![0u8; 2 * 1024 * 1024];
+    loop {
+        let n = entry.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        let msg = format!(
+            "SHA256 mismatch for {} (expected {}, got {})",
+            file_path, expected, actual
+        );
+        let _ = ui.ui_print(&msg);
+        bail!("{}", msg);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn critical_partition_classification() {
+        assert!(is_critical_block_partition("/dev/block/by-name/boot_a"));
+        assert!(is_critical_block_partition("/dev/block/by-name/vbmeta_b"));
+        assert!(is_critical_block_partition("/dev/block/by-name/dtbo_a"));
+        assert!(is_critical_block_partition("/dev/block/by-name/vendor_boot_a"));
+        assert!(is_critical_block_partition("/dev/block/by-name/super"));
+        assert!(is_critical_block_partition("/dev/block/mapper/system_a"));
+        assert!(!is_critical_block_partition("/dev/block/by-name/preloader_raw_a"));
+        assert!(!is_critical_block_partition("/dev/block/by-name/logo_a"));
+        assert!(!is_critical_block_partition("/dev/block/by-name/tkv_b"));
+    }
+
+    #[test]
+    fn resolve_block_path_preserves_existing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fake_block");
+        fs::write(&file, b"ok").unwrap();
+        let s = file.to_string_lossy().to_string();
+        assert_eq!(resolve_block_path(&s), s);
+    }
+
+    #[test]
+    fn resolve_block_path_strips_slot_for_unslotted_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let unslotted = dir.path().join("cust");
+        fs::write(&unslotted, b"ok").unwrap();
+        let slotted = format!("{}_a", unslotted.to_string_lossy());
+        assert_eq!(resolve_block_path(&slotted), unslotted.to_string_lossy());
+    }
 }

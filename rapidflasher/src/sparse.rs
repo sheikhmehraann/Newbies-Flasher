@@ -91,7 +91,17 @@ pub fn flash_sparse(
     }
 
     writer.flush()?;
+    let _ = writer.get_ref().sync_all();
 
+    Ok(())
+}
+
+fn write_zeroes<W: Write>(writer: &mut W, mut bytes: u64, zero_buf: &[u8]) -> Result<()> {
+    while bytes > 0 {
+        let to_write = std::cmp::min(bytes, zero_buf.len() as u64) as usize;
+        writer.write_all(&zero_buf[..to_write])?;
+        bytes -= to_write as u64;
+    }
     Ok(())
 }
 
@@ -125,7 +135,12 @@ fn write_sparse<R: Read, W: Write + Seek>(reader: &mut R, writer: &mut W) -> Res
         let _reserved = reader.read_u16::<LittleEndian>()?;
         let chunk_sz = reader.read_u32::<LittleEndian>()?;
         let total_sz = reader.read_u32::<LittleEndian>()?;
-        let data_sz = (total_sz as u64) - (chunk_hdr_sz as u64);
+        if chunk_hdr_sz > 12 {
+            io::copy(&mut reader.take((chunk_hdr_sz - 12) as u64), &mut io::sink())?;
+        }
+        let data_sz = (total_sz as u64)
+            .checked_sub(chunk_hdr_sz as u64)
+            .ok_or_else(|| anyhow::anyhow!("Invalid sparse chunk total_sz < chunk_hdr_sz"))?;
         let output_sz = (chunk_sz as u64) * (blk_sz as u64);
 
         match chunk_type {
@@ -135,7 +150,8 @@ fn write_sparse<R: Read, W: Write + Seek>(reader: &mut R, writer: &mut W) -> Res
             CHUNK_TYPE_FILL => {
                 let fill_val = reader.read_u32::<LittleEndian>()?;
                 if fill_val == 0 {
-                    seek_or_write(writer, output_sz, &zero_buf)?;
+                    // FILL(0) must explicitly zero existing block data (never skip via seek)
+                    write_zeroes(writer, output_sz, &zero_buf)?;
                 } else {
                     let mut fill_block = vec![0u8; blk_sz as usize];
                     let fb = fill_val.to_le_bytes();
@@ -182,4 +198,53 @@ fn seek_or_write<W: Write + Seek>(writer: &mut W, mut bytes: u64, buf: &[u8]) ->
         bytes -= to_write as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn sparse_fill_zero_overwrites_dirty_target_while_dont_care_seeks() {
+        let blk = 4096u32;
+        let mut sparse = Vec::new();
+        sparse.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
+        sparse.extend_from_slice(&1u16.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&28u16.to_le_bytes());
+        sparse.extend_from_slice(&12u16.to_le_bytes());
+        sparse.extend_from_slice(&blk.to_le_bytes());
+        sparse.extend_from_slice(&3u32.to_le_bytes());
+        sparse.extend_from_slice(&3u32.to_le_bytes());
+        sparse.extend_from_slice(&0u32.to_le_bytes());
+
+        // Chunk 1: RAW (0xAA)
+        sparse.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&(12 + blk).to_le_bytes());
+        sparse.extend_from_slice(&vec![0xAAu8; blk as usize]);
+
+        // Chunk 2: FILL(0)
+        sparse.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&16u32.to_le_bytes());
+        sparse.extend_from_slice(&0u32.to_le_bytes());
+
+        // Chunk 3: DONT_CARE
+        sparse.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&12u32.to_le_bytes());
+
+        // Dirty pre-existing block device filled with 0xFF
+        let mut target = Cursor::new(vec![0xFFu8; (blk * 3) as usize]);
+        write_sparse(&mut Cursor::new(sparse), &mut target).unwrap();
+        let out = target.into_inner();
+        assert!(out[0..4096].iter().all(|&b| b == 0xAA));
+        assert!(out[4096..8192].iter().all(|&b| b == 0x00), "FILL(0) must zero dirty blocks!");
+        assert!(out[8192..12288].iter().all(|&b| b == 0xFF), "DONT_CARE should seek over unchanged blocks");
+    }
 }

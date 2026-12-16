@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 
@@ -49,15 +51,112 @@ pub fn update_dynamic_partitions(
     if !ops.remove_all_groups && ops.groups.is_empty() {
         incremental_update(ui, &ops)?;
     } else {
+        unmount_known_partitions();
         let info = parse_lpdump()?;
         full_flash(ui, &info, &ops)?;
         let tool_path = "/tmp/lptools/lptools";
         for part in ops.sizes.keys() {
             let _ = exec_binary(ui, tool_path, &["map", part]);
+            wait_for_path(&format!("/dev/block/mapper/{}", part), 3);
         }
     }
 
     Ok(())
+}
+
+pub fn remap_dynamic_partitions(
+    ui: &mut RecoveryUI,
+    archive: &mut zip::ZipArchive<File>,
+    op_list_file: &str,
+) -> Result<()> {
+    extract_tools(archive)?;
+    let op_list_path = "/tmp/op_list_remap";
+    package_extract_file(archive, op_list_file, op_list_path)?;
+    let default_ops = parse_op_list(op_list_path)?;
+    let _ = fs::remove_file(op_list_path);
+
+    let ops = if default_ops.auto_detect_active_slot {
+        process_auto_op_list(ui, default_ops)?
+    } else {
+        default_ops
+    };
+
+    let tool = "/tmp/lptools/lptools";
+    let mut parts: Vec<String> = ops.sizes.keys().cloned().collect();
+    parts.sort();
+    for part in &parts {
+        let _ = Command::new(tool)
+            .args(["unmap", part])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let ok = exec_binary(ui, tool, &["map", part])?;
+        if !ok {
+            ui.ui_print(&format!("Warning: remap failed for {}", part))?;
+        } else {
+            wait_for_path(&format!("/dev/block/mapper/{}", part), 3);
+        }
+    }
+    Ok(())
+}
+
+fn unmount_known_partitions() {
+    const MOUNT_POINTS: &[&str] = &[
+        "/system",
+        "/system_root",
+        "/system_ext",
+        "/product",
+        "/vendor",
+        "/odm",
+        "/system_dlkm",
+        "/vendor_dlkm",
+        "/odm_dlkm",
+        "/vendor_ext",
+        "/mi_ext",
+        "/my_bigball",
+        "/my_carrier",
+        "/my_company",
+        "/my_engineering",
+        "/my_heytap",
+        "/my_manifest",
+        "/my_preload",
+        "/my_product",
+        "/my_region",
+        "/my_stock",
+        "/my_version",
+        "/tr_carrier",
+        "/tr_company",
+        "/tr_mi",
+        "/tr_overlayfs",
+        "/tr_preload",
+        "/tr_product",
+        "/tr_region",
+        "/tr_theme",
+        "/tr_manifest",
+        "/tr_misc",
+    ];
+    for mp in MOUNT_POINTS {
+        let _ = Command::new("umount")
+            .arg(mp)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn wait_for_path(path: &str, max_secs: u64) -> bool {
+    let p = Path::new(path);
+    if p.exists() {
+        return true;
+    }
+    let steps = max_secs * 10;
+    for _ in 0..steps {
+        thread::sleep(Duration::from_millis(100));
+        if p.exists() {
+            return true;
+        }
+    }
+    false
 }
 
 fn create_mountable_placeholder(tool: &str, name: &str) {
@@ -181,6 +280,9 @@ fn ensure_recovery_logical_placeholders(tool: &str) {
 fn incremental_update(ui: &mut RecoveryUI, ops: &OpList) -> Result<()> {
     let tool = "/tmp/lptools/lptools";
 
+    // Unmount logical mountpoints natively before touching super metadata
+    unmount_known_partitions();
+
     // Clear Virtual A/B COW snapshots first so extents are freed
     let _ = Command::new(tool)
         .arg("clear-cow")
@@ -265,14 +367,14 @@ fn incremental_update(ui: &mut RecoveryUI, ops: &OpList) -> Result<()> {
 
         // lptools create already maps the dm device; only call map if the node isn't present yet
         let mapper_path = format!("/dev/block/mapper/{}", part);
-        if !Path::new(&mapper_path).exists() {
+        if !wait_for_path(&mapper_path, 1) {
             let _ = Command::new(tool)
                 .args(["map", part])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
         }
-        if !Path::new(&mapper_path).exists() {
+        if !wait_for_path(&mapper_path, 3) {
             bail!("Logical partition device missing after create/map: {}", mapper_path);
         }
     }
@@ -550,4 +652,25 @@ fn process_auto_op_list(ui: &mut RecoveryUI, raw: OpList) -> Result<OpList> {
     }
 
     Ok(new_ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn parses_auto_incremental_op_list() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "# comment").unwrap();
+        writeln!(f, "auto_detect_active_slot").unwrap();
+        writeln!(f, "resize system 1048576").unwrap();
+        writeln!(f, "resize tr_product 2097152 # trailing comment").unwrap();
+        let ops = parse_op_list(f.path().to_str().unwrap()).unwrap();
+        assert!(ops.auto_detect_active_slot);
+        assert!(!ops.remove_all_groups);
+        assert_eq!(ops.sizes.get("system").map(String::as_str), Some("1048576"));
+        assert_eq!(ops.sizes.get("tr_product").map(String::as_str), Some("2097152"));
+    }
 }

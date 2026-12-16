@@ -1,0 +1,188 @@
+name: Rust Test Suite & QEMU Verification
+
+on:
+  push:
+    paths:
+      - 'Cargo.toml'
+      - 'rapidflasher/**'
+      - 'nf-cli/**'
+      - 'scripts/**'
+      - '.github/workflows/test-rust-suite.yml'
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Cargo Test + Cross-Compile + QEMU ARM64 E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install QEMU & Zig cross-compiler
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          python3 -m pip install --quiet --break-system-packages ziglang
+          sudo tee /usr/local/bin/zig-cc-x64 >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --target=*) shift ;;
+              -target) shift 2 ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec python3 -m ziglang cc -target x86_64-linux-musl "${args[@]}"
+          EOF
+          sudo tee /usr/local/bin/zig-cc-arm64 >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --target=*) shift ;;
+              -target) shift 2 ;;
+              -Wl,--fix-cortex-a53-843419) shift ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec python3 -m ziglang cc -target aarch64-linux-musl "${args[@]}"
+          EOF
+          sudo tee /usr/local/bin/zig-ar >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          exec python3 -m ziglang ar "$@"
+          EOF
+          sudo chmod 0755 /usr/local/bin/zig-cc-x64 /usr/local/bin/zig-cc-arm64 /usr/local/bin/zig-ar
+
+      - name: Run cargo test --workspace
+        run: cargo test --workspace -- --nocapture
+
+      - name: Cross-compile both static musl binaries
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes -C linker=rust-lld -C linker-flavor=ld.lld --remap-path-prefix=${HOME}=/build"
+
+          CC_aarch64_unknown_linux_musl=zig-cc-arm64 AR_aarch64_unknown_linux_musl=zig-ar \
+            cargo build --release -p rapidflasher --target aarch64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=zig-cc-x64 AR_x86_64_unknown_linux_musl=zig-ar \
+            cargo build --release -p nf-cli --target x86_64-unknown-linux-musl
+
+          file target/aarch64-unknown-linux-musl/release/update-binary
+          file target/x86_64-unknown-linux-musl/release/nf
+
+      - name: Deep E2E verification (nf + QEMU ARM64 update-binary)
+        run: |
+          set -euo pipefail
+          NF="$PWD/target/x86_64-unknown-linux-musl/release/nf"
+          UB="$PWD/target/aarch64-unknown-linux-musl/release/update-binary"
+          WORK="/tmp/nf_ci_verify"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/imgs" "$WORK/out" "$WORK/exec_out"
+
+          python3 - "$WORK" <<'PY'
+          import pathlib, struct, sys
+          work = pathlib.Path(sys.argv[1])
+          imgs = work / "imgs"
+          (imgs / "boot.img").write_bytes(b"ANDROID!" + b"\x11" * 4088)
+          (imgs / "dtbo.img").write_bytes(b"\xd7\xb7\xab\x1e" + b"\x22" * 4092)
+          (imgs / "vbmeta.img").write_bytes(b"AVB0" + b"\x33" * 4092)
+          (imgs / "apusys.img").write_bytes(b"\x88\x16\x88\x58" + b"\x44" * 4092)
+          (imgs / "logo.bin").write_bytes(b"\x88\x16\x88\x58" + b"\x66" * 4092)
+          blk = 4096
+          sp = bytearray()
+          sp += struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, blk, 2, 2, 0)
+          sp += struct.pack("<HHII", 0xCAC1, 0, 1, 12 + blk) + (b"\xAA" * blk)
+          sp += struct.pack("<HHII", 0xCAC2, 0, 1, 16) + struct.pack("<I", 0)
+          (imgs / "system.img").write_bytes(bytes(sp))
+          (imgs / "tr_product.img").write_bytes(b"\x77" * 8192)
+          PY
+
+          "$NF" build \
+            --work-dir "$WORK/imgs" \
+            --output "$WORK/out/test.zip" \
+            --device "Infinix GT 20 Pro" \
+            --codename "X6871" \
+            --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 \
+            --zip-level 0 \
+            --both-slots \
+            --template-dir "$PWD/template"
+
+          "$NF" extract "$WORK/out/test.zip" "$WORK/extracted"
+          test -f "$WORK/extracted/images/logo.img"
+          test -f "$WORK/extracted/system.img.zst"
+
+          python3 - "$WORK" "$UB" <<'PY'
+          import gzip, hashlib, os, pathlib, struct, subprocess, sys, zipfile
+          work = pathlib.Path(sys.argv[1])
+          ub = sys.argv[2]
+          out_dir = work / "exec_out"
+          pkg = work / "qemu_test.zip"
+
+          sys_zst = (work / "extracted" / "system.img.zst").read_bytes()
+          gz_payload = gzip.compress(b"GZIP_OK_PAYLOAD" * 256)
+          boot_bytes = (work / "imgs" / "boot.img").read_bytes()
+          boot_sha = hashlib.sha256(boot_bytes).hexdigest()
+          boot_md5 = hashlib.md5(boot_bytes).hexdigest()
+
+          blk = 4096
+          sp = bytearray()
+          sp += struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, blk, 3, 3, 0)
+          sp += struct.pack("<HHII", 0xCAC1, 0, 1, 12 + blk) + (b"\xBB" * blk)
+          sp += struct.pack("<HHII", 0xCAC2, 0, 1, 16) + struct.pack("<I", 0)
+          sp += struct.pack("<HHII", 0xCAC3, 0, 1, 12)
+          dirty_target = out_dir / "sparse_target.bin"
+          dirty_target.write_bytes(b"\xFF" * (blk * 3))
+
+          script = f"""
+          ui_print "CI QEMU ARM64 test"
+          verify_md5sum "boot.img" "boot.md5"
+          verify_sha256 "boot.img" "{boot_sha}"
+          package_extract_file "boot.img" "{out_dir}/boot_out.img"
+          package_extract_file "boot.img" "/dev/block/by-name/preloader_raw_a"
+          package_flash_partition "0" "system.img.zst" "{out_dir}/system_raw.img"
+          package_flash_partition "1" "gz_part.img.gz" "{out_dir}/gz_out.bin"
+          package_flash_partition "2" "sparse.img" "{dirty_target}"
+          sync
+          ui_print "CI QEMU ARM64 OK"
+          """.strip() + "\n"
+
+          with zipfile.ZipFile(pkg, "w", zipfile.ZIP_STORED) as z:
+              z.writestr("META-INF/com/google/android/updater-script", script)
+              z.writestr("boot.img", boot_bytes)
+              z.writestr("boot.md5", boot_md5 + "  boot.img\n")
+              z.writestr("system.img.zst", sys_zst)
+              z.writestr("gz_part.img.gz", gz_payload)
+              z.writestr("sparse.img", bytes(sp))
+
+          r_fd, w_fd = os.pipe()
+          os.set_inheritable(w_fd, True)
+          proc = subprocess.Popen(
+              ["qemu-aarch64-static", ub, "3", str(w_fd), str(pkg)],
+              pass_fds=(w_fd,),
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          os.close(w_fd)
+          ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
+          _, stderr = proc.communicate(timeout=60)
+          print(ui_out)
+          if stderr:
+              print("STDERR:", stderr)
+          assert proc.returncode == 0
+          assert "Warning: Block device /dev/block/by-name/preloader_raw_a not found, skipping" in ui_out
+          assert "CI QEMU ARM64 OK" in ui_out
+          assert (out_dir / "boot_out.img").read_bytes() == boot_bytes
+          sys_raw = (out_dir / "system_raw.img").read_bytes()
+          assert sys_raw[:4096] == b"\xAA" * 4096 and sys_raw[4096:] == b"\x00" * 4096
+          assert (out_dir / "gz_out.bin").read_bytes() == b"GZIP_OK_PAYLOAD" * 256
+          sp_out = dirty_target.read_bytes()
+          assert sp_out[:4096] == b"\xBB" * 4096
+          assert sp_out[4096:8192] == b"\x00" * 4096
+          assert sp_out[8192:] == b"\xFF" * 4096
+          PY
+
+          "$NF" gofile-servers auto 3

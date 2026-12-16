@@ -1,6 +1,6 @@
 [package]
 name = "rapidflasher"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -14,13 +14,10 @@ regex = "1.10"
 libc = "0.2"
 byteorder = "1.4"
 md-5 = "0.11.0"
+sha2 = "0.10"
 
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+[dev-dependencies]
+tempfile = "3.14"
 
 [[bin]]
 name = "update-binary"

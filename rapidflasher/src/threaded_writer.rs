@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::sync::mpsc;
 use std::thread;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 
 pub struct ThreadedWriter {
     sender: Option<mpsc::SyncSender<Vec<u8>>>,
@@ -42,7 +42,8 @@ impl ThreadedWriter {
     pub fn finish(mut self) -> Result<()> {
         drop(self.sender.take());
         if let Some(h) = self.handle.take() {
-            h.join().unwrap()?;
+            h.join()
+                .map_err(|_| anyhow!("ThreadedWriter background thread panicked"))??;
         }
         Ok(())
     }
@@ -60,5 +61,29 @@ impl Write for ThreadedWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn writes_and_flushes_regular_file() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        let mut w = ThreadedWriter::new(out.to_string_lossy().to_string(), 64 * 1024);
+        let payload = vec![0xABu8; 256 * 1024];
+        w.write_all(&payload).unwrap();
+        w.finish().unwrap();
+        assert_eq!(fs::read(&out).unwrap(), payload);
+    }
+
+    #[test]
+    fn surfaces_open_error_without_panic() {
+        let w = ThreadedWriter::new("/nonexistent_dir_xyz/out.bin".to_string(), 4096);
+        assert!(w.finish().is_err());
     }
 }

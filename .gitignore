@@ -1,4 +1,6 @@
+target/
 rapidflasher/target/
+nf-cli/target/
 *.zip
 *.img
 *.img.zst
