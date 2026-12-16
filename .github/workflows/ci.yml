@@ -108,7 +108,7 @@ jobs:
 
           mkdir -p bin assets/META-INF/com/google/android
           cp -f target/aarch64-unknown-linux-musl/release/update-binary assets/META-INF/com/google/android/update-binary
-          cp -f target/x86_64_unknown_linux_musl/release/newbies-flasher bin/newbies-flasher
+          cp -f target/x86_64-unknown-linux-musl/release/newbies-flasher bin/newbies-flasher
           chmod 0755 bin/newbies-flasher assets/META-INF/com/google/android/update-binary
           file bin/newbies-flasher assets/META-INF/com/google/android/update-binary
           file bin/newbies-flasher | grep -q "static"
