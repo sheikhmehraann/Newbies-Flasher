@@ -19,7 +19,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            cmake ninja-build pkg-config curl jq unzip qemu-user-static
+            cmake ninja-build pkg-config curl jq unzip
+          sudo apt-get install -y -qq --no-install-recommends qemu-user || \
+            sudo apt-get install -y -qq --no-install-recommends qemu-user-static
           python3 -m pip install --quiet --break-system-packages ziglang
 
           sudo tee /usr/local/bin/zig-cc-x64 >/dev/null <<'EOF'
@@ -141,10 +143,12 @@ jobs:
 
           # 3. Run the REAL compiled ARM64 update-binary under qemu-aarch64-static!
           python3 - "$WORK" <<'PY'
-          import gzip, hashlib, os, pathlib, struct, subprocess, sys, zipfile
+          import gzip, hashlib, os, pathlib, shutil, struct, subprocess, sys, zipfile
           work = pathlib.Path(sys.argv[1])
           out_dir = work / "exec_out"
           pkg = work / "qemu_test.zip"
+          qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+          assert qemu, "No qemu-aarch64 binary found in PATH"
 
           # Read zstd-compressed system.img.zst produced by nf-cli
           sys_zst = (work / "extracted" / "system.img.zst").read_bytes()
@@ -164,11 +168,12 @@ jobs:
           boot_sha = hashlib.sha256(boot_bytes).hexdigest()
           boot_md5 = hashlib.md5(boot_bytes).hexdigest()
 
+          var_ref = "$" + "{TEST_VAR}"
           script = f"""
           ui_print "QEMU ARM64 RapidFlasher test start"
           show_progress "0.2" "1"
           set TEST_VAR "hello_rust"
-          ui_print "Var=${{TEST_VAR}}"
+          ui_print "Var={var_ref}"
           verify_md5sum "boot.img" "boot.md5"
           verify_sha256 "boot.img" "{boot_sha}"
           package_extract_file "boot.img" "{out_dir}/boot_out.img"
@@ -191,7 +196,7 @@ jobs:
           r_fd, w_fd = os.pipe()
           os.set_inheritable(w_fd, True)
           proc = subprocess.Popen(
-              ["qemu-aarch64-static", "template/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
+              [qemu, "template/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
               pass_fds=(w_fd,),
               stdout=subprocess.PIPE,
               stderr=subprocess.PIPE,

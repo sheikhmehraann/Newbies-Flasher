@@ -22,7 +22,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          sudo apt-get install -y -qq --no-install-recommends qemu-user || \
+            sudo apt-get install -y -qq --no-install-recommends qemu-user-static
           python3 -m pip install --quiet --break-system-packages ziglang
           sudo tee /usr/local/bin/zig-cc-x64 >/dev/null <<'EOF'
           #!/usr/bin/env bash
@@ -115,11 +116,13 @@ jobs:
           test -f "$WORK/extracted/system.img.zst"
 
           python3 - "$WORK" "$UB" <<'PY'
-          import gzip, hashlib, os, pathlib, struct, subprocess, sys, zipfile
+          import gzip, hashlib, os, pathlib, shutil, struct, subprocess, sys, zipfile
           work = pathlib.Path(sys.argv[1])
           ub = sys.argv[2]
           out_dir = work / "exec_out"
           pkg = work / "qemu_test.zip"
+          qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+          assert qemu, "No qemu-aarch64 binary found in PATH"
 
           sys_zst = (work / "extracted" / "system.img.zst").read_bytes()
           gz_payload = gzip.compress(b"GZIP_OK_PAYLOAD" * 256)
@@ -160,7 +163,7 @@ jobs:
           r_fd, w_fd = os.pipe()
           os.set_inheritable(w_fd, True)
           proc = subprocess.Popen(
-              ["qemu-aarch64-static", ub, "3", str(w_fd), str(pkg)],
+              [qemu, ub, "3", str(w_fd), str(pkg)],
               pass_fds=(w_fd,),
               stdout=subprocess.PIPE,
               stderr=subprocess.PIPE,
