@@ -4,7 +4,7 @@ use crate::writer::ThreadedWriter;
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use md5::{Digest as Md5Digest, Md5};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
