@@ -258,16 +258,23 @@ jobs:
                   ;;
                 map)
                   [ "$#" -eq 1 ] || { echo "map requires 1 arg, got $#" >&2; exit 2; }
-                  : > "/dev/block/mapper/$1"
+                  if [ -f "/dev/block/mapper/.unmapped_$1" ]; then
+                    mv -f "/dev/block/mapper/.unmapped_$1" "/dev/block/mapper/$1"
+                  elif [ ! -e "/dev/block/mapper/$1" ]; then
+                    : > "/dev/block/mapper/$1"
+                  fi
                   exit 0
                   ;;
                 unmap)
                   [ "$#" -eq 1 ] || { echo "unmap requires 1 arg, got $#" >&2; exit 2; }
-                  rm -f "/dev/block/mapper/$1"
+                  if [ -f "/dev/block/mapper/$1" ]; then
+                    mv -f "/dev/block/mapper/$1" "/dev/block/mapper/.unmapped_$1"
+                  fi
                   exit 0
                   ;;
                 remove)
                   [ "$#" -eq 1 ] || { echo "remove requires 1 arg, got $#" >&2; exit 2; }
+                  rm -f "/dev/block/mapper/$1" "/dev/block/mapper/.unmapped_$1"
                   exit 0
                   ;;
                 *)
