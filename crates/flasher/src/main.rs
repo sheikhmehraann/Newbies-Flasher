@@ -77,6 +77,18 @@ fn execute_script(
             "verify_sha256" if tokens.len() >= 3 => {
                 block::verify_sha256(archive, &tokens[1], &tokens[2])?;
             }
+            "verify_block_sha256" if tokens.len() >= 4 => {
+                let expected_bytes: u64 = tokens[2]
+                    .parse()
+                    .with_context(|| format!("invalid byte count '{}'", tokens[2]))?;
+                block::verify_block_sha256(&tokens[1], expected_bytes, &tokens[3], ui)?;
+            }
+            "verify_block_size" if tokens.len() >= 3 => {
+                let min_bytes: u64 = tokens[2]
+                    .parse()
+                    .with_context(|| format!("invalid byte count '{}'", tokens[2]))?;
+                block::verify_block_size(&tokens[1], min_bytes, ui)?;
+            }
             "package_extract_file" if tokens.len() >= 3 => {
                 block::package_extract_file(archive, &tokens[1], &tokens[2], ui)?;
             }
@@ -152,10 +164,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn longest_variable_name_expands_first() {
+    fn expands_long_and_braced_vars_first() {
         let mut vars = HashMap::new();
-        vars.insert("SLOT".into(), "_a".into());
-        vars.insert("SLOT_OTHER".into(), "_b".into());
-        assert_eq!(expand_vars("boot$SLOT_OTHER boot${SLOT}", &vars), "boot_b boot_a");
+        vars.insert("SLOT".to_string(), "_a".to_string());
+        vars.insert("SLOT_OTHER".to_string(), "_b".to_string());
+        assert_eq!(
+            expand_vars("/dev/block/mapper/system${SLOT} $SLOT_OTHER", &vars),
+            "/dev/block/mapper/system_a _b"
+        );
     }
 }

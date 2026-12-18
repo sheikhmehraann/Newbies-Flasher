@@ -1,19 +1,9 @@
+use crate::http::{self, DownloadTarget};
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::time::Duration;
 use url::Url;
-
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-#[derive(Debug, Clone)]
-pub struct ResolvedFile {
-    pub name: String,
-    pub size: u64,
-    pub download_url: String,
-    pub origin: String,
-}
 
 #[derive(Deserialize)]
 struct ShareTokenResp {
@@ -46,11 +36,11 @@ struct DownloadUrlResp {
     url: String,
 }
 
-pub fn is_frbox_url(raw: &str) -> bool {
+pub fn matches(raw: &str) -> bool {
     raw.contains("frbox.transsion.com") || raw.contains("/disk/s/")
 }
 
-pub fn parse_share_url(raw: &str) -> Result<(String, String, String)> {
+fn parse_share_url(raw: &str) -> Result<(String, String, String)> {
     let parsed = Url::parse(raw).context("invalid FRBox URL")?;
     let share_id = parsed
         .path_segments()
@@ -71,35 +61,17 @@ pub fn parse_share_url(raw: &str) -> Result<(String, String, String)> {
     Ok((share_id, pwd, origin))
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn extract_api_endpoint(html: &str) -> Option<String> {
+pub fn extract_api_endpoint(html: &str) -> Option<String> {
     if let Ok(re) = Regex::new(r#"PDS_CONFIG\s*=\s*JSON\.parse\(decodeURIComponent\("([^"]+)"\)\)"#)
         && let Some(cap) = re.captures(html)
     {
-        let decoded = percent_decode(&cap[1]);
+        let decoded = http::percent_decode(&cap[1]);
         if let Ok(cfg) = serde_json::from_str::<Value>(&decoded) {
-            if let Some(ep) = cfg["api_endpoint"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(ep) = cfg["api_endpoint"]
+                .as_str()
+                .or_else(|| cfg["endpoints"]["api_endpoint"].as_str())
+                .filter(|s| !s.is_empty())
+            {
                 return Some(ep.trim_end_matches('/').to_string());
             }
             if let Some(dom) = cfg["domain_id"].as_str().filter(|s| !s.is_empty()) {
@@ -116,7 +88,7 @@ fn extract_api_endpoint(html: &str) -> Option<String> {
 }
 
 fn fetch_api_host(agent: &ureq::Agent, share_url: &str) -> String {
-    if let Ok(resp) = agent.get(share_url).set("User-Agent", UA).call()
+    if let Ok(resp) = agent.get(share_url).set("User-Agent", http::DEFAULT_UA).call()
         && let Ok(html) = resp.into_string()
         && let Some(ep) = extract_api_endpoint(&html)
     {
@@ -147,12 +119,12 @@ fn list_recursive(
         }
         let resp: FileListResp = agent
             .post(&format!("{}/v2/file/list", api_host))
-            .set("User-Agent", UA)
+            .set("User-Agent", http::DEFAULT_UA)
             .set("Origin", origin)
             .set("Referer", &referer)
             .set("x-share-token", share_token)
             .send_json(body)
-            .context("FRBox file list request failed")?
+            .context("FRBox file list failed")?
             .into_json()?;
 
         for item in resp.items {
@@ -174,12 +146,12 @@ fn list_recursive(
 fn resolve_redirect(url: &str, origin: &str) -> String {
     let no_redir = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(20))
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(20))
         .build();
     let res = no_redir
         .get(url)
-        .set("User-Agent", UA)
+        .set("User-Agent", http::DEFAULT_UA)
         .set("Referer", &format!("{}/", origin))
         .call();
     if let Ok(resp) = res
@@ -192,18 +164,15 @@ fn resolve_redirect(url: &str, origin: &str) -> String {
     url.to_string()
 }
 
-pub fn resolve_largest_archive(share_url: &str) -> Result<ResolvedFile> {
-    let (share_id, pwd, origin) = parse_share_url(share_url)?;
+pub fn resolve(raw_url: &str) -> Result<DownloadTarget> {
+    let (share_id, pwd, origin) = parse_share_url(raw_url)?;
     let referer = format!("{}/", origin);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build();
-    let api_host = fetch_api_host(&agent, share_url);
+    let agent = http::build_agent(20, 30);
+    let api_host = fetch_api_host(&agent, raw_url);
 
     let token_resp: ShareTokenResp = agent
         .post(&format!("{}/v2/share_link/get_share_token", api_host))
-        .set("User-Agent", UA)
+        .set("User-Agent", http::DEFAULT_UA)
         .set("Origin", &origin)
         .set("Referer", &referer)
         .send_json(serde_json::json!({
@@ -228,12 +197,12 @@ pub fn resolve_largest_archive(share_url: &str) -> Result<ResolvedFile> {
         bail!("FRBox share {} contains no files", share_id);
     }
 
-    let archive_exts = [".zip", ".7z", ".rar", ".tar", ".tgz", ".zst", ".xz", ".gz", ".bin"];
+    let exts = [".zip", ".7z", ".rar", ".tar", ".tgz", ".zst", ".xz", ".gz", ".bin", ".img"];
     let best = files
         .iter()
         .filter(|f| {
-            let lower = f.name.to_ascii_lowercase();
-            archive_exts.iter().any(|e| lower.ends_with(e))
+            let l = f.name.to_ascii_lowercase();
+            exts.iter().any(|e| l.ends_with(e))
         })
         .max_by_key(|f| f.size)
         .or_else(|| files.iter().max_by_key(|f| f.size))
@@ -244,7 +213,7 @@ pub fn resolve_largest_archive(share_url: &str) -> Result<ResolvedFile> {
     } else {
         let dl: DownloadUrlResp = agent
             .post(&format!("{}/v2/file/get_share_link_download_url", api_host))
-            .set("User-Agent", UA)
+            .set("User-Agent", http::DEFAULT_UA)
             .set("Origin", &origin)
             .set("Referer", &referer)
             .set("x-share-token", &token_resp.share_token)
@@ -258,37 +227,14 @@ pub fn resolve_largest_archive(share_url: &str) -> Result<ResolvedFile> {
     };
 
     if raw_dl.is_empty() {
-        bail!("FRBox returned empty download URL for {}", best.name);
+        bail!("FRBox returned empty download URL");
     }
 
     let final_dl = resolve_redirect(&raw_dl, &origin);
-    Ok(ResolvedFile {
-        name: best.name.clone(),
-        size: best.size,
-        download_url: final_dl,
-        origin,
+    Ok(DownloadTarget {
+        url: final_dl,
+        filename: Some(best.name.clone()),
+        headers: vec![("Referer".to_string(), referer)],
+        user_agent: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_share_id_and_password() {
-        let (id, pwd, origin) =
-            parse_share_url("https://frbox.transsion.com/disk/s/4za2hncsy83?pwd=urJ66A").unwrap();
-        assert_eq!(id, "4za2hncsy83");
-        assert_eq!(pwd, "urJ66A");
-        assert_eq!(origin, "https://frbox.transsion.com");
-    }
-
-    #[test]
-    fn decodes_percent_encoded_pds_config() {
-        let html = r#"window.PDS_CONFIG=JSON.parse(decodeURIComponent("%7B%22api_endpoint%22%3A%22https%3A%2F%2Ffra315.api.aliyunpds.com%22%7D"));"#;
-        assert_eq!(
-            extract_api_endpoint(html).as_deref(),
-            Some("https://fra315.api.aliyunpds.com")
-        );
-    }
 }

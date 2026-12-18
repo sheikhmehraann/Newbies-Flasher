@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       archive_url:
-        description: Firmware archive URL (Direct, FRBox, Gofile, Pixeldrain, GDrive, MediaFire, Mega, Dropbox, SourceForge)
+        description: Firmware archive URL (Direct, FRBox, GoFile, Pixeldrain, GDrive, MediaFire, Mega, Dropbox, SourceForge)
         required: true
         type: string
       device:
@@ -54,12 +54,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - name: Install transfer and extraction tools
+      - name: Install fallback archive tools
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends aria2 p7zip-full
+          sudo apt-get install -y -qq --no-install-recommends p7zip-full
 
       - name: Ensure CLI binary is executable
         run: |
@@ -97,7 +97,7 @@ jobs:
           rm -rf /tmp/nf_work/raw
           ls -lh "${OUT_ZIP}"
 
-      - name: Upload to Gofile
+      - name: Upload to GoFile
         id: upload
         env:
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
@@ -116,5 +116,6 @@ jobs:
             echo "- File: \`$(basename "${{ steps.pack.outputs.zip_path }}")\`"
             echo "- ZSTD level: \`${{ inputs.zst_level }}\` / ZIP level: \`${{ inputs.zip_level }}\`"
             echo "- Slots: both (_a and _b)"
+            echo "- SHA-256: \`${{ steps.upload.outputs.sha256 }}\`"
             echo "- Download: ${{ steps.upload.outputs.download_url }}"
           } >> "$GITHUB_STEP_SUMMARY"

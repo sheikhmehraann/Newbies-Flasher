@@ -7,9 +7,10 @@ Pure-Rust Android recovery flashable ZIP builder and static ARM64 recovery flash
 - Dual-slot A/B flashing always enabled for all slotted partitions.
 - Root-level image packaging with no `firmware/` or `images/` subdirectory.
 - Full multi-threaded ZSTD compression (`--zst-level 1..22`) and ZIP Deflate compression (`--zip-level 0..9`).
-- Native Rust `payload.bin` (CrAU v2) and Android sparse image decoding.
+- Zero-copy parallel `payload.bin` (CrAU v2) decoding directly from `STORED` OTA ZIPs and Android sparse image decoding.
 - Output naming: `<codename>-<version>-Flashable.zip` (for example `X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip`).
-- Built-in downloader (direct, FRBox, Gofile, Pixeldrain, Google Drive, MediaFire, Dropbox, SourceForge) and Gofile uploader.
+- Concurrent 32-connection HTTP Range downloader (direct, FRBox, GoFile, Pixeldrain, Google Drive, MediaFire, Dropbox, SourceForge, OneDrive, Archive.org) and latency-probed streaming `rustls` GoFile uploader.
+- Static ARM64 recovery `update-binary` supporting `phhusson/lptools` syntax, `liblp` `super` partition cleanup, and optional post-flash verification.
 
 ## Layout
 
@@ -17,7 +18,7 @@ Pure-Rust Android recovery flashable ZIP builder and static ARM64 recovery flash
 - `crates/flasher` - static ARM64 recovery `update-binary` (`assets/META-INF/com/google/android/update-binary`).
 - `assets/META-INF/bin/` - static ARM64 `avbctl` and `lptools`.
 - `.github/workflows/ci.yml` - unit tests, static musl builds, QEMU ARM64 E2E verification, and binary publishing.
-- `.github/workflows/build.yml` - download, extract, build flashable ZIP, and upload to Gofile.
+- `.github/workflows/build.yml` - download, extract, build flashable ZIP, and upload to GoFile.
 
 ## CLI Usage
 

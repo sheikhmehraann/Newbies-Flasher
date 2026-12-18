@@ -1,8 +1,9 @@
 mod build;
 mod download;
 mod extract;
-mod frbox;
-mod gofile;
+mod gofile_api;
+mod hosts;
+mod http;
 mod naming;
 mod payload;
 mod sparse;
@@ -23,6 +24,8 @@ enum Commands {
     Download {
         url: String,
         output: PathBuf,
+        #[arg(long, default_value_t = 32)]
+        connections: usize,
     },
     Extract {
         archive: PathBuf,
@@ -82,7 +85,11 @@ fn default_assets_dir() -> PathBuf {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Download { url, output } => download::download_url(&url, &output),
+        Commands::Download {
+            url,
+            output,
+            connections,
+        } => download::download_url(&url, &output, connections),
         Commands::Extract { archive, out_dir } => extract::extract_archive(&archive, &out_dir),
         Commands::Build {
             work_dir,
@@ -116,13 +123,17 @@ fn main() -> Result<()> {
             folder_id,
             zone,
         } => {
-            let res = gofile::upload_file(&file, token.as_deref(), folder_id.as_deref(), &zone)?;
-            println!("[upload] Link: {} (server: {})", res.download_page, res.server);
+            let res = gofile_api::upload_file(&file, token.as_deref(), folder_id.as_deref(), &zone)?;
+            println!(
+                "[upload] Link: {} (server: {}, sha256: {})",
+                res.download_page, res.server, res.sha256
+            );
             Ok(())
         }
         Commands::ProbeGofile { zone, top } => {
-            for (srv, ms) in gofile::rank_servers(&zone, top)? {
-                println!("{}.gofile.io {}ms", srv, ms);
+            let servers = gofile_api::rank_servers(&zone, top)?;
+            for (srv, ms) in servers {
+                println!("{}\t{} ms", srv, ms);
             }
             Ok(())
         }

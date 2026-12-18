@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zip::write::SimpleFileOptions;
@@ -179,14 +179,23 @@ fn find_payload_bin(root: &Path) -> Option<PathBuf> {
 }
 
 fn compress_zst(src: &Path, dst: &Path, level: i32, workers: u32) -> Result<u64> {
-    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(src)?);
-    let out = BufWriter::with_capacity(1024 * 1024, File::create(dst)?);
+    let src_len = src.metadata()?.len();
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(src)?);
+    let out = BufWriter::with_capacity(4 * 1024 * 1024, File::create(dst)?);
     let mut encoder = zstd::stream::write::Encoder::new(out, level)?;
+    let _ = encoder.set_pledged_src_size(Some(src_len));
     if workers > 1 {
         let _ = encoder.multithread(workers);
     }
     let _ = encoder.long_distance_matching(true);
-    io::copy(&mut reader, &mut encoder)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        encoder.write_all(&buf[..n])?;
+    }
     let mut inner = encoder.finish()?;
     inner.flush()?;
     Ok(dst.metadata()?.len())

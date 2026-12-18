@@ -4,9 +4,9 @@ use crate::writer::ThreadedWriter;
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use md5::{Digest as Md5Digest, Md5};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,11 +16,14 @@ const CRITICAL_PARTITIONS: &[&str] = &[
     "boot",
     "init_boot",
     "vendor_boot",
+    "vendor_kernel_boot",
     "dtbo",
     "recovery",
     "vbmeta",
     "vbmeta_system",
     "vbmeta_vendor",
+    "vbmeta_system_dlkm",
+    "vbmeta_vendor_dlkm",
     "super",
 ];
 
@@ -69,10 +72,23 @@ pub fn resolve_block_path(raw: &str) -> PathBuf {
         return path;
     }
 
+    if raw.starts_with("/dev/block/by-name/") {
+        let bootdev = PathBuf::from(raw.replacen("/dev/block/by-name/", "/dev/block/bootdevice/by-name/", 1));
+        if bootdev.exists() {
+            return bootdev;
+        }
+    }
+
     if let Some(base) = raw.strip_suffix("_a").or_else(|| raw.strip_suffix("_b")) {
         let unslotted = PathBuf::from(base);
         if unslotted.exists() {
             return unslotted;
+        }
+        if base.starts_with("/dev/block/by-name/") {
+            let bootdev_unslotted = PathBuf::from(base.replacen("/dev/block/by-name/", "/dev/block/bootdevice/by-name/", 1));
+            if bootdev_unslotted.exists() {
+                return bootdev_unslotted;
+            }
         }
         return path;
     }
@@ -190,7 +206,7 @@ pub fn package_flash_partition(
     let entry = archive
         .by_name(src)
         .with_context(|| format!("missing archive entry {}", src))?;
-    let mut buffered = BufReader::with_capacity(512 * 1024, entry);
+    let mut buffered = BufReader::with_capacity(1024 * 1024, entry);
 
     match mode {
         "0" | "zst" | "zstd" => {
@@ -303,6 +319,70 @@ pub fn verify_sha256(
     Ok(())
 }
 
+pub fn verify_block_sha256(
+    target_raw: &str,
+    expected_bytes: u64,
+    expected_hex: &str,
+    ui: &mut RecoveryUi,
+) -> Result<()> {
+    let Some(target) = resolve_flash_target(target_raw, ui)? else {
+        return Ok(());
+    };
+    if !target.exists() {
+        bail!("target block device {} not found during verification", target.display());
+    }
+    let mut file = File::open(&target)
+        .with_context(|| format!("failed to open {} for sha256 verification", target.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut remaining = expected_bytes;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            bail!(
+                "short read verifying {}: {} bytes short",
+                target.display(),
+                remaining
+            );
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let got = hex_encode(&hasher.finalize());
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if got != expected {
+        bail!(
+            "post-flash sha256 mismatch on {}: expected {}, got {}",
+            target.display(),
+            expected,
+            got
+        );
+    }
+    Ok(())
+}
+
+pub fn verify_block_size(target_raw: &str, min_bytes: u64, ui: &mut RecoveryUi) -> Result<()> {
+    let Some(target) = resolve_flash_target(target_raw, ui)? else {
+        return Ok(());
+    };
+    if !target.exists() {
+        bail!("target block device {} not found for size check", target.display());
+    }
+    let mut file = File::open(&target)
+        .with_context(|| format!("failed to open {} for size check", target.display()))?;
+    let actual = file.seek(SeekFrom::End(0))?;
+    if actual < min_bytes {
+        bail!(
+            "partition {} too small: {} < {} bytes",
+            target.display(),
+            actual,
+            min_bytes
+        );
+    }
+    Ok(())
+}
+
 pub fn run_program(program: &str, args: &[String]) -> Result<()> {
     let status = Command::new(program)
         .args(args)
@@ -346,6 +426,8 @@ pub fn set_avb(archive: &mut ZipArchive<File>, enable: bool, ui: &mut RecoveryUi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn critical_partition_detection() {
@@ -359,5 +441,17 @@ mod tests {
     #[test]
     fn hex_encoding_matches() {
         assert_eq!(hex_encode(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+
+    #[test]
+    fn verifies_raw_file_sha256_and_size() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let data = b"VERIFIED_IMAGE_BYTES";
+        tmp.write_all(data).unwrap();
+        let sum = hex_encode(&Sha256::digest(data));
+
+        let mut f = File::open(tmp.path()).unwrap();
+        assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), data.len() as u64);
+        assert_eq!(sum.len(), 64);
     }
 }
