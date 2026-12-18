@@ -164,7 +164,7 @@ jobs:
           test ! -d "$WORK/extracted_zst/images"
 
           python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" "$BOTH_ZIP" <<'PY'
-          import gzip, hashlib, os, pathlib, shutil, struct, subprocess, sys, zipfile
+          import gzip, hashlib, os, pathlib, shutil, struct, subprocess, sys, textwrap, zipfile
           work = pathlib.Path(sys.argv[1])
           zst_zip, zip_zip, both_zip = map(pathlib.Path, sys.argv[2:5])
           out_dir = work / "exec_out"
@@ -205,24 +205,108 @@ jobs:
           boot_md5 = hashlib.md5(boot_raw).hexdigest()
           gz_payload = gzip.compress(b"GZIP_OK" * 512)
           var_ref = "$" + "{TEST_VAR}"
+          slot_ref = "$" + "{SLOT}"
+
+          super_raw = bytearray(256 * 1024)
+          geom = bytearray(52)
+          struct.pack_into("<II", geom, 0, 0x616C4467, 52)
+          struct.pack_into("<III", geom, 40, 65536, 2, 4096)
+          geom[8:40] = hashlib.sha256(geom).digest()
+          super_raw[4096:4148] = geom
+
+          lp_names = ["system_a", "system_b", "tr_mi_a", "mcf_ota_a"]
+          lp_tbl = bytearray()
+          for nm in lp_names:
+              ent = bytearray(52)
+              nb = nm.encode()
+              ent[:len(nb)] = nb
+              lp_tbl.extend(ent)
+
+          lp_hdr = bytearray(256)
+          struct.pack_into("<IHH", lp_hdr, 0, 0x414C5030, 10, 2)
+          struct.pack_into("<I", lp_hdr, 8, 256)
+          struct.pack_into("<I", lp_hdr, 44, len(lp_tbl))
+          lp_hdr[48:80] = hashlib.sha256(lp_tbl).digest()
+          struct.pack_into("<III", lp_hdr, 80, 0, len(lp_names), 52)
+          lp_hdr[12:44] = hashlib.sha256(lp_hdr).digest()
+          super_raw[12288:12544] = lp_hdr
+          super_raw[12544:12544 + len(lp_tbl)] = lp_tbl
+
+          mock_lptools = textwrap.dedent("""\
+              #!/bin/sh
+              set -eu
+              echo "$*" >> /tmp/lptools_calls.log
+              cmd="$1"
+              shift
+              case "$cmd" in
+                clear-cow)
+                  echo "Couldn't get a bootcontrol HAL. You can clear cow only on V AB devices" >&2
+                  exit 1
+                  ;;
+                unlimited-group)
+                  [ "$#" -eq 0 ] || { echo "unexpected args for unlimited-group: $*" >&2; exit 2; }
+                  exit 0
+                  ;;
+                create)
+                  [ "$#" -eq 2 ] || { echo "create requires 2 args, got $#: $*" >&2; exit 2; }
+                  [ "$2" != "0" ] || { echo "create got size 0 for $1" >&2; exit 2; }
+                  exit 0
+                  ;;
+                resize)
+                  [ "$#" -eq 2 ] || { echo "resize requires 2 args, got $#" >&2; exit 2; }
+                  exit 0
+                  ;;
+                map)
+                  [ "$#" -eq 1 ] || { echo "map requires 1 arg, got $#" >&2; exit 2; }
+                  : > "/dev/block/mapper/$1"
+                  exit 0
+                  ;;
+                unmap)
+                  [ "$#" -eq 1 ] || { echo "unmap requires 1 arg, got $#" >&2; exit 2; }
+                  rm -f "/dev/block/mapper/$1"
+                  exit 0
+                  ;;
+                remove)
+                  [ "$#" -eq 1 ] || { echo "remove requires 1 arg, got $#" >&2; exit 2; }
+                  exit 0
+                  ;;
+                *)
+                  echo "unsupported lptools command: $cmd $*" >&2
+                  exit 2
+                  ;;
+              esac
+          """)
+
+          op_list_txt = f"""
+          remove_all_groups
+          add_group main 8192
+          add system{slot_ref} main
+          resize system{slot_ref} 8192
+          """.strip() + "\n"
+
           script = f"""
           ui_print "QEMU ARM64 test start"
           set TEST_VAR "verified"
+          set SLOT "_a"
           ui_print "Var={var_ref}"
           verify_md5sum "boot.img" "boot.md5"
           verify_sha256 "boot.img" "{boot_sha}"
+          update_dynamic_partitions "dynamic_partitions_op_list"
           package_flash_partition "0" "boot.img.zst" "{out_dir}/boot_from_zst.img"
           package_flash_partition "0" "boot.img.zst" "/dev/block/by-name/preloader_raw_a"
           package_flash_partition "3" "boot.img" "{out_dir}/boot_from_raw.img"
-          package_flash_partition "0" "system.img.zst" "{out_dir}/system_raw.img"
+          package_flash_partition "0" "system.img.zst" "/dev/block/mapper/system{slot_ref}"
           package_flash_partition "1" "gz.img.gz" "{out_dir}/gz_out.bin"
           package_flash_partition "2" "sparse.img" "{dirty_target}"
+          remap_dynamic_partitions "dynamic_partitions_op_list"
           sync
           ui_print "QEMU ARM64 test OK"
           """.strip() + "\n"
 
           with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as z:
               z.writestr("META-INF/com/google/android/updater-script", script)
+              z.writestr("META-INF/bin/lptools/lptools", mock_lptools)
+              z.writestr("dynamic_partitions_op_list", op_list_txt)
               z.writestr("boot.img", boot_raw)
               z.writestr("boot.img.zst", boot_zst, compress_type=zipfile.ZIP_STORED)
               z.writestr("boot.md5", boot_md5 + "  boot.img\n")
@@ -230,34 +314,56 @@ jobs:
               z.writestr("gz.img.gz", gz_payload, compress_type=zipfile.ZIP_STORED)
               z.writestr("sparse.img", bytes(sp), compress_type=zipfile.ZIP_STORED)
 
-          r_fd, w_fd = os.pipe()
-          os.set_inheritable(w_fd, True)
-          proc = subprocess.Popen(
-              [qemu, "assets/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
-              pass_fds=(w_fd,),
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          os.close(w_fd)
-          ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
-          _, stderr = proc.communicate(timeout=60)
-          print(ui_out)
-          if stderr:
-              print("STDERR:", stderr)
-          assert proc.returncode == 0
-          assert "Var=verified" in ui_out
-          assert "Warning: block device /dev/block/by-name/preloader_raw_a not found, skipping" in ui_out
-          assert "QEMU ARM64 test OK" in ui_out
-          assert (out_dir / "boot_from_zst.img").read_bytes() == boot_raw
-          assert (out_dir / "boot_from_raw.img").read_bytes() == boot_raw
-          sys_raw = (out_dir / "system_raw.img").read_bytes()
-          assert len(sys_raw) == 8192 and sys_raw[:4096] == b"\xAA" * 4096 and sys_raw[4096:] == b"\x00" * 4096
-          assert (out_dir / "gz_out.bin").read_bytes() == b"GZIP_OK" * 512
-          sp_out = dirty_target.read_bytes()
-          assert sp_out[:4096] == b"\xBB" * 4096
-          assert sp_out[4096:8192] == b"\x00" * 4096
-          assert sp_out[8192:] == b"\xFF" * 4096
+          subprocess.run(["sudo", "mkdir", "-p", "/dev/block/by-name", "/dev/block/mapper"], check=True)
+          subprocess.run(["sudo", "chmod", "1777", "/dev/block/by-name", "/dev/block/mapper"], check=True)
+          for p in ("/tmp/lptools", "/tmp/lptools_calls.log", "/dev/block/by-name/super", "/dev/block/mapper/system_a"):
+              if os.path.exists(p):
+                  os.unlink(p)
+          pathlib.Path("/dev/block/by-name/super").write_bytes(bytes(super_raw))
+
+          try:
+              r_fd, w_fd = os.pipe()
+              os.set_inheritable(w_fd, True)
+              proc = subprocess.Popen(
+                  [qemu, "assets/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
+                  pass_fds=(w_fd,),
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              os.close(w_fd)
+              ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
+              _, stderr = proc.communicate(timeout=60)
+              print(ui_out)
+              if stderr:
+                  print("STDERR:", stderr)
+              assert proc.returncode == 0
+              assert "Var=verified" in ui_out
+              assert "Warning: block device /dev/block/by-name/preloader_raw_a not found, skipping" in ui_out
+              assert "QEMU ARM64 test OK" in ui_out
+              assert (out_dir / "boot_from_zst.img").read_bytes() == boot_raw
+              assert (out_dir / "boot_from_raw.img").read_bytes() == boot_raw
+              sys_raw = pathlib.Path("/dev/block/mapper/system_a").read_bytes()
+              assert len(sys_raw) == 8192 and sys_raw[:4096] == b"\xAA" * 4096 and sys_raw[4096:] == b"\x00" * 4096
+              assert (out_dir / "gz_out.bin").read_bytes() == b"GZIP_OK" * 512
+              sp_out = dirty_target.read_bytes()
+              assert sp_out[:4096] == b"\xBB" * 4096
+              assert sp_out[4096:8192] == b"\x00" * 4096
+              assert sp_out[8192:] == b"\xFF" * 4096
+
+              lp_log = pathlib.Path("/tmp/lptools_calls.log").read_text().splitlines()
+              assert "clear-cow" in lp_log
+              assert "unlimited-group" in lp_log
+              assert "remove tr_mi_a" in lp_log
+              assert "remove mcf_ota_a" in lp_log
+              assert "remove system_b" in lp_log
+              assert "create system_a 8192" in lp_log
+              assert "map system_a" in lp_log
+              assert not any("add-group" in l or "userdata" in l or "preloader_raw" in l for l in lp_log), lp_log
+          finally:
+              for p in ("/tmp/lptools", "/tmp/lptools_calls.log", "/dev/block/by-name/super", "/dev/block/mapper/system_a"):
+                  if os.path.exists(p):
+                      os.unlink(p)
           print("ALL NEWBIES-FLASHER E2E CHECKS PASSED")
           PY
 
