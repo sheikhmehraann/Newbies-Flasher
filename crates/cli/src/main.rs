@@ -24,7 +24,7 @@ enum Commands {
     Download {
         url: String,
         output: PathBuf,
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 48)]
         connections: usize,
     },
     Extract {

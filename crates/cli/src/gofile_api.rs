@@ -12,11 +12,12 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
 
-const PUMP_BUF: usize = 2 * 1024 * 1024;
-const SOCKET_BUF: i32 = 4 * 1024 * 1024;
+const PUMP_BUF: usize = 4 * 1024 * 1024;
+const SOCKET_BUF: i32 = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct ApiResp {
@@ -193,21 +194,43 @@ fn pump_multipart_and_hash<W: Write>(
 ) -> Result<String> {
     writer.write_all(headers_and_prefix)?;
 
-    let mut reader = BufReader::with_capacity(PUMP_BUF, file);
-    let mut buf = vec![0u8; PUMP_BUF];
-    let mut hasher = Sha256::new();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(2);
+    let hasher_handle = thread::spawn(move || -> Sha256 {
+        let mut reader = BufReader::with_capacity(PUMP_BUF, file);
+        let mut hasher = Sha256::new();
+        loop {
+            let mut buf = vec![0u8; PUMP_BUF];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match reader.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return hasher;
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            buf.truncate(filled);
+            hasher.update(&buf);
+            if tx.send(Ok(buf)).is_err() {
+                break;
+            }
+        }
+        hasher
+    });
+
     let mut sent = 0u64;
     let t0 = Instant::now();
     let mut last_log = Instant::now();
 
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        writer.write_all(&buf[..n])?;
-        sent += n as u64;
+    for item in rx {
+        let chunk = item?;
+        writer.write_all(&chunk)?;
+        sent += chunk.len() as u64;
 
         if progress && file_size >= 16 * 1024 * 1024 && last_log.elapsed() >= Duration::from_secs(5) {
             let pct = (sent as f64 / file_size as f64) * 100.0;
@@ -222,6 +245,10 @@ fn pump_multipart_and_hash<W: Write>(
             last_log = Instant::now();
         }
     }
+
+    let hasher = hasher_handle
+        .join()
+        .map_err(|_| anyhow!("upload reader thread panicked"))?;
 
     writer.write_all(suffix)?;
     writer.flush()?;
@@ -400,7 +427,7 @@ pub fn upload_to_endpoint(
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("invalid TLS host name {}", host))?;
         let mut conn = ClientConnection::new(tls_config(), server_name)?;
-        conn.set_buffer_limit(Some(4 * 1024 * 1024));
+        conn.set_buffer_limit(Some(8 * 1024 * 1024));
         let mut tls = StreamOwned::new(conn, tcp);
         let sha = pump_multipart_and_hash(&mut tls, &req_head, file, file_size, &suffix, true)?;
         let resp = read_http_json_response(&mut tls)?;

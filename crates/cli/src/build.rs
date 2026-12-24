@@ -230,7 +230,7 @@ fn write_zip_file(
         opts = opts.compression_level(Some(lvl));
     }
     zip.start_file(archive_name, opts)?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(src_path)?);
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(src_path)?);
     io::copy(&mut reader, zip)?;
     Ok(())
 }
@@ -480,7 +480,7 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
         cfg.zip_level
     );
 
-    let out_file = BufWriter::with_capacity(2 * 1024 * 1024, File::create(&out_path)?);
+    let out_file = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&out_path)?);
     let mut zip = ZipWriter::new(out_file);
 
     let update_bin = cfg
@@ -552,6 +552,9 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
 
     for (entry_name, src_path) in packed_files.values() {
         write_zip_file(&mut zip, entry_name, src_path, img_method, img_level, 0o644)?;
+        if cfg.zst_level > 0 {
+            let _ = fs::remove_file(src_path);
+        }
     }
 
     let mut inner = zip.finish()?;

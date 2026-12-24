@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MIN_PARALLEL_SIZE: u64 = 4 * 1024 * 1024;
-const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
-const STREAM_BUF: usize = 1024 * 1024;
+const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+const STREAM_BUF: usize = 4 * 1024 * 1024;
 const MAX_CHUNK_RETRIES: usize = 5;
 const MAX_HEDGES: u8 = 2;
 
