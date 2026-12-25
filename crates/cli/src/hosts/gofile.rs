@@ -23,7 +23,7 @@ pub fn resolve(raw_url: &str) -> Result<DownloadTarget> {
         .ok_or_else(|| anyhow!("invalid GoFile URL"))?;
 
     let token = gofile_api::create_guest_token()?;
-    let wt = gofile_api::fetch_website_token();
+    let wt = gofile_api::compute_website_token(&token, http::DEFAULT_UA);
     let agent = http::build_agent(15, 30);
 
     let mut stack = vec![code.to_string()];
@@ -31,7 +31,7 @@ pub fn resolve(raw_url: &str) -> Result<DownloadTarget> {
 
     while let Some(cid) = stack.pop() {
         let resp: ApiResp = agent
-            .get(&format!("https://api.gofile.io/contents/{}?wt={}", cid, wt))
+            .get(&format!("https://api.gofile.io/contents/{}", cid))
             .set("User-Agent", http::DEFAULT_UA)
             .set("Authorization", &format!("Bearer {}", token))
             .set("X-Website-Token", &wt)

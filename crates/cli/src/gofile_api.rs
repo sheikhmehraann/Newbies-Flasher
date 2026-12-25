@@ -1,7 +1,6 @@
 use crate::http::DEFAULT_UA;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
-use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::Deserialize;
@@ -73,18 +72,23 @@ pub fn create_guest_token() -> Result<String> {
         .ok_or_else(|| anyhow!("missing token in GoFile response"))
 }
 
-pub fn fetch_website_token() -> String {
-    if let Ok(resp) = api_agent()
-        .get("https://gofile.io/dist/js/config.js")
-        .set("User-Agent", DEFAULT_UA)
-        .call()
-        && let Ok(js) = resp.into_string()
-        && let Ok(re) = Regex::new(r#"wt["']?\s*[:=]\s*["']([A-Za-z0-9]{10,})["']"#)
-        && let Some(cap) = re.captures(&js)
-    {
-        return cap[1].to_string();
+pub fn compute_website_token_at(token: &str, user_agent: &str, bucket: u64) -> String {
+    let raw = format!("{}::::{}::{}::12af056dacea0b", user_agent, token, bucket);
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:02x}", b);
     }
-    "4fd6sg89d7s6".to_string()
+    out
+}
+
+pub fn compute_website_token(token: &str, user_agent: &str) -> String {
+    let bucket = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 14400)
+        .unwrap_or(0);
+    compute_website_token_at(token, user_agent, bucket)
 }
 
 pub fn rank_servers(zone: &str, top_n: usize) -> Result<Vec<(String, u128)>> {
