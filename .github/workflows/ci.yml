@@ -151,15 +151,17 @@ jobs:
             --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
             --zst-level 3 --zip-level 6
 
-          ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          BOTH_ZIP="$WORK/out_both/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
+          ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
+          BOTH_ZIP="$WORK/out_both/X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
           test -f "$ZST_ZIP" && test -f "$ZIP_ZIP" && test -f "$BOTH_ZIP"
 
           ./bin/newbies-flasher extract "$ZST_ZIP" "$WORK/extracted_zst"
-          test -f "$WORK/extracted_zst/boot.img.zst"
+          test -f "$WORK/extracted_zst/boot.img"
+          test -f "$WORK/extracted_zst/vbmeta.img"
           test -f "$WORK/extracted_zst/logo.img.zst"
           test -f "$WORK/extracted_zst/system.img.zst"
+          test -f "$WORK/extracted_zst/userdata.img.zst"
           test ! -d "$WORK/extracted_zst/firmware"
           test ! -d "$WORK/extracted_zst/images"
 
@@ -174,12 +176,16 @@ jobs:
           with zipfile.ZipFile(zst_zip) as z:
               names = z.namelist()
               assert not any(n.startswith(("firmware/", "images/")) for n in names), names
-              assert {"boot.img.zst", "vbmeta.img.zst", "logo.img.zst", "system.img.zst", "tr_product.img.zst"}.issubset(names)
+              assert {"boot.img", "vbmeta.img", "logo.img.zst", "system.img.zst", "tr_product.img.zst", "userdata.img.zst"}.issubset(names)
               script_txt = z.read("META-INF/com/google/android/updater-script").decode()
+              assert "Flashing Script By Mehraan" in script_txt
+              assert "Flashing Images on The Device" in script_txt
+              assert "ROM Flashing Completed" in script_txt
               for part in ("boot", "vbmeta", "logo"):
                   assert f"/dev/block/by-name/{part}_a" in script_txt
                   assert f"/dev/block/by-name/{part}_b" in script_txt
-              boot_zst = z.read("boot.img.zst")
+              assert "/dev/block/by-name/userdata" in script_txt
+              boot_zst = z.read("logo.img.zst")
               sys_zst = z.read("system.img.zst")
 
           with zipfile.ZipFile(zip_zip) as z:
@@ -189,7 +195,8 @@ jobs:
 
           with zipfile.ZipFile(both_zip) as z:
               assert z.getinfo("META-INF/com/google/android/updater-script").compress_type == zipfile.ZIP_DEFLATED
-              assert "boot.img.zst" in z.namelist()
+              assert "boot.img" in z.namelist()
+              assert "system.img.zst" in z.namelist()
 
           blk = 4096
           sp = bytearray()
@@ -206,6 +213,7 @@ jobs:
           gz_payload = gzip.compress(b"GZIP_OK" * 512)
           var_ref = "$" + "{TEST_VAR}"
           slot_ref = "$" + "{SLOT}"
+          slot_name_ref = "$" + "{SLOT_NAME}"
 
           super_raw = bytearray(256 * 1024)
           geom = bytearray(52)
@@ -296,11 +304,12 @@ jobs:
           set TEST_VAR "verified"
           set SLOT "_a"
           ui_print "Var={var_ref}"
+          ui_print "Slot={slot_name_ref}"
           verify_md5sum "boot.img" "boot.md5"
           verify_sha256 "boot.img" "{boot_sha}"
           update_dynamic_partitions "dynamic_partitions_op_list"
-          package_flash_partition "0" "boot.img.zst" "{out_dir}/boot_from_zst.img"
-          package_flash_partition "0" "boot.img.zst" "/dev/block/by-name/preloader_raw_a"
+          package_flash_partition "0" "logo.img.zst" "{out_dir}/boot_from_zst.img"
+          package_flash_partition "0" "logo.img.zst" "/dev/block/by-name/preloader_raw_a"
           package_flash_partition "3" "boot.img" "{out_dir}/boot_from_raw.img"
           package_flash_partition "0" "system.img.zst" "/dev/block/mapper/system{slot_ref}"
           package_flash_partition "1" "gz.img.gz" "{out_dir}/gz_out.bin"
@@ -315,7 +324,7 @@ jobs:
               z.writestr("META-INF/bin/lptools/lptools", mock_lptools)
               z.writestr("dynamic_partitions_op_list", op_list_txt)
               z.writestr("boot.img", boot_raw)
-              z.writestr("boot.img.zst", boot_zst, compress_type=zipfile.ZIP_STORED)
+              z.writestr("logo.img.zst", boot_zst, compress_type=zipfile.ZIP_STORED)
               z.writestr("boot.md5", boot_md5 + "  boot.img\n")
               z.writestr("system.img.zst", sys_zst, compress_type=zipfile.ZIP_STORED)
               z.writestr("gz.img.gz", gz_payload, compress_type=zipfile.ZIP_STORED)
@@ -346,9 +355,10 @@ jobs:
                   print("STDERR:", stderr)
               assert proc.returncode == 0
               assert "Var=verified" in ui_out
+              assert "Slot=A" in ui_out
               assert "Warning: block device /dev/block/by-name/preloader_raw_a not found, skipping" in ui_out
               assert "QEMU ARM64 test OK" in ui_out
-              assert (out_dir / "boot_from_zst.img").read_bytes() == boot_raw
+              assert (out_dir / "boot_from_zst.img").read_bytes() == b"\x88\x16\x88\x58" + b"\x33" * 4092
               assert (out_dir / "boot_from_raw.img").read_bytes() == boot_raw
               sys_raw = pathlib.Path("/dev/block/mapper/system_a").read_bytes()
               assert len(sys_raw) == 8192 and sys_raw[:4096] == b"\xAA" * 4096 and sys_raw[4096:] == b"\x00" * 4096

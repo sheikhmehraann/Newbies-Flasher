@@ -33,7 +33,9 @@ fn execute_script(
 ) -> Result<()> {
     let mut vars = HashMap::new();
     let active_slot = block::get_active_slot();
+    let slot_name = if active_slot == "_b" { "B" } else { "A" };
     vars.insert("SLOT".to_string(), active_slot.clone());
+    vars.insert("SLOT_NAME".to_string(), slot_name.to_string());
 
     for (idx, raw_line) in script.lines().enumerate() {
         let line = raw_line.trim();

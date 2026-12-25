@@ -2,7 +2,7 @@ pub fn sanitize_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = false;
     for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '(' | ')') {
             out.push(ch);
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
@@ -49,7 +49,7 @@ mod tests {
     fn formats_transsion_flashable_name() {
         assert_eq!(
             format_flashable_filename("X6871", "16.3.0.155SP22(IN009PF001AZ)"),
-            "X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+            "X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
         );
     }
 
@@ -57,7 +57,7 @@ mod tests {
     fn avoids_duplicate_codename_prefix() {
         assert_eq!(
             format_flashable_filename("X6871", "X6871-16.3.0.155SP22(IN009PF001AZ)"),
-            "X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+            "X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
         );
     }
 

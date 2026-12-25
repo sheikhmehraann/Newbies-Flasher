@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -39,23 +39,14 @@ const LOGICAL_PARTITIONS: &[&str] = &[
     "tr_region",
 ];
 
-const CRITICAL_ORDER: &[&str] = &[
-    "vbmeta",
-    "vbmeta_system",
-    "vbmeta_vendor",
-    "boot",
-    "init_boot",
-    "vendor_boot",
-    "dtbo",
-    "recovery",
-];
-
 const NON_SLOTTED_PARTITIONS: &[&str] = &[
     "boot_para",
+    "cache",
     "cust",
     "efuse",
     "expdb",
     "frp",
+    "metadata",
     "misc",
     "nvcfg",
     "nvdata",
@@ -69,22 +60,12 @@ const NON_SLOTTED_PARTITIONS: &[&str] = &[
     "sec1",
     "seccfg",
     "tranfs",
-];
-
-const SKIP_PARTITIONS: &[&str] = &[
-    "cache",
-    "metadata",
-    "preloader",
-    "preloader_emmc",
-    "preloader_ufs",
-    "super",
-    "super_empty",
     "userdata",
     "userdata_stripe_0",
     "userdata_stripe_1",
-    "vendor_boot-debug",
 ];
 
+const RAW_UNCOMPRESSED_PARTITIONS: &[&str] = &["boot", "vendor_boot", "lk", "vbmeta"];
 const LARGE_IMAGE_THRESHOLD: u64 = 32 * 1024 * 1024;
 
 pub struct BuildConfig {
@@ -93,6 +74,7 @@ pub struct BuildConfig {
     pub device: String,
     pub codename: String,
     pub version: String,
+    pub maintainer: String,
     pub zst_level: i32,
     pub zip_level: u8,
     pub vbmeta: String,
@@ -107,11 +89,31 @@ fn is_non_slotted(name: &str) -> bool {
     NON_SLOTTED_PARTITIONS.contains(&name)
 }
 
-fn is_skipped(name: &str) -> bool {
-    SKIP_PARTITIONS.contains(&name)
-        || name.starts_with("userdata")
-        || name.ends_with("-debug")
-        || name.starts_with("super")
+fn keeps_raw_img(name: &str) -> bool {
+    RAW_UNCOMPRESSED_PARTITIONS.contains(&name)
+}
+
+fn format_utc_mmddyyyy(unix_secs: i64) -> String {
+    let z = unix_secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{:02}/{:02}/{:04}", m, d, year)
+}
+
+fn center_line(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        return text.to_string();
+    }
+    let pad = (width - len) / 2;
+    format!("{}{}", " ".repeat(pad), text)
 }
 
 fn collect_images(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
@@ -147,7 +149,7 @@ fn collect_images(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
                 .unwrap_or(&part_name)
                 .to_string();
 
-            if is_skipped(&base) || path.metadata()?.len() == 0 {
+            if path.metadata()?.len() == 0 {
                 continue;
             }
             found.entry(base).or_insert(path);
@@ -290,30 +292,12 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
         Ok(())
     })?;
 
-    let mut logical_list: Vec<(String, PathBuf, u64)> = Vec::new();
-    let mut static_list: Vec<(String, PathBuf, u64)> = Vec::new();
-
+    let mut logical_list: Vec<(String, u64)> = Vec::new();
     for (name, path) in &images {
-        let raw_size = path.metadata()?.len();
         if is_logical(name) {
-            logical_list.push((name.clone(), path.clone(), raw_size));
-        } else {
-            static_list.push((name.clone(), path.clone(), raw_size));
+            logical_list.push((name.clone(), path.metadata()?.len()));
         }
     }
-
-    static_list.sort_by(|a, b| {
-        let pa = CRITICAL_ORDER
-            .iter()
-            .position(|&x| x == a.0)
-            .unwrap_or(usize::MAX);
-        let pb = CRITICAL_ORDER
-            .iter()
-            .position(|&x| x == b.0)
-            .unwrap_or(usize::MAX);
-        pa.cmp(&pb).then_with(|| a.0.cmp(&b.0))
-    });
-    logical_list.sort_by_key(|x| std::cmp::Reverse(x.2));
 
     let tmp_dir = tempfile::tempdir_in(&cfg.work_dir)
         .or_else(|_| tempfile::tempdir())
@@ -324,6 +308,10 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
         let mut small = Vec::new();
         let mut large = Vec::new();
         for (name, path) in &images {
+            if keeps_raw_img(name) {
+                packed_files.insert(name.clone(), (format!("{}.img", name), path.clone()));
+                continue;
+            }
             let sz = path.metadata()?.len();
             if sz >= LARGE_IMAGE_THRESHOLD {
                 large.push((name.clone(), path.clone(), sz));
@@ -365,94 +353,126 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
         }
     }
 
-    let flash_mode = if cfg.zst_level > 0 { "0" } else { "3" };
-
     let mut op_list = String::new();
     if !logical_list.is_empty() {
-        let total_logical: u64 = logical_list.iter().map(|(_, _, sz)| *sz).sum();
+        let total_logical: u64 = logical_list.iter().map(|(_, sz)| *sz).sum();
         op_list.push_str("remove_all_groups\n");
         op_list.push_str(&format!("add_group main {}\n", total_logical));
-        for (name, _, sz) in &logical_list {
+        for (name, sz) in &logical_list {
             op_list.push_str(&format!("add {}${{SLOT}} main\n", name));
             op_list.push_str(&format!("resize {}${{SLOT}} {}\n", name, sz));
         }
     }
 
+    let maintainer = if cfg.maintainer.trim().is_empty() {
+        "Mehraan"
+    } else {
+        cfg.maintainer.trim()
+    };
+    let build_date = format_utc_mmddyyyy(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    );
+    let avb_label = match cfg.vbmeta.to_ascii_lowercase().as_str() {
+        "disable" => "Disabled",
+        "enable" => "Enabled",
+        _ => "Skipped",
+    };
+    let codename_clean = cfg.codename.trim();
+    let device_line = if codename_clean.is_empty() {
+        cfg.device.clone()
+    } else {
+        format!("{} ({})", cfg.device, codename_clean)
+    };
+
     let mut script = String::new();
-    script.push_str("ui_print \"----------------------------------------\"\n");
-    script.push_str(&format!("ui_print \"Device: {}\"\n", cfg.device));
-    script.push_str(&format!("ui_print \"Codename: {}\"\n", cfg.codename));
-    script.push_str(&format!("ui_print \"Version: {}\"\n", cfg.version));
-    script.push_str("ui_print \"Mode: Dual-Slot A/B\"\n");
-    script.push_str("ui_print \"----------------------------------------\"\n");
+    script.push_str("ui_print \"========================================\"\n");
+    script.push_str(&format!(
+        "ui_print \"{}\"\n",
+        center_line("Flashing Script By Mehraan", 40)
+    ));
+    script.push_str("ui_print \"========================================\"\n");
+    script.push_str(&format!("ui_print \" Device     : {}\"\n", device_line));
+    script.push_str(&format!("ui_print \" Version    : {}\"\n", cfg.version));
+    script.push_str(&format!("ui_print \" Maintainer : {}\"\n", maintainer));
+    script.push_str(&format!("ui_print \" Build Date : {}\"\n", build_date));
+    script.push_str("ui_print \"========================================\"\n");
     script.push_str("show_progress \"0.1\" \"2\"\n");
-    if !cfg.codename.trim().is_empty() {
-        script.push_str(&format!("verify_device \"{}\"\n", cfg.codename.trim()));
+    if !codename_clean.is_empty() {
+        script.push_str(&format!("verify_device \"{}\"\n", codename_clean));
+        script.push_str(&format!("ui_print \"Verified Device : {}\"\n", codename_clean));
+    }
+    script.push_str("ui_print \"Active Slot : ${SLOT_NAME}\"\n");
+    script.push_str(&format!("ui_print \"AVB vbmeta : {}\"\n", avb_label));
+    script.push_str("ui_print \"========================================\"\n");
+    script.push_str(&format!(
+        "ui_print \"{}\"\n",
+        center_line("Flashing Images on The Device", 40)
+    ));
+    script.push_str("ui_print \"========================================\"\n");
+
+    if !logical_list.is_empty() {
+        script.push_str("update_dynamic_partitions \"dynamic_partitions_op_list\"\n");
     }
 
-    let total_steps = (static_list.len() + logical_list.len()).max(1) as f32;
-    let mut done_steps = 0usize;
-
-    for (name, _, _) in &static_list {
+    let total_steps = images.len().max(1) as f32;
+    for (idx, name) in images.keys().enumerate() {
         let (entry_name, _) = &packed_files[name];
-        if is_non_slotted(name) {
+        let mode = if entry_name.ends_with(".zst") {
+            "0"
+        } else {
+            "3"
+        };
+        if is_logical(name) {
+            script.push_str(&format!("ui_print \"Flashing {}...\"\n", name));
+            script.push_str(&format!(
+                "package_flash_partition \"{}\" \"{}\" \"/dev/block/mapper/{}${{SLOT}}\"\n",
+                mode, entry_name, name
+            ));
+        } else if is_non_slotted(name) {
             script.push_str(&format!("ui_print \"Flashing {}...\"\n", name));
             script.push_str(&format!(
                 "package_flash_partition \"{}\" \"{}\" \"/dev/block/by-name/{}\"\n",
-                flash_mode, entry_name, name
+                mode, entry_name, name
             ));
         } else {
-            script.push_str(&format!("ui_print \"Flashing {} (slot a + b)...\"\n", name));
+            script.push_str(&format!("ui_print \"Flashing {} to both slots...\"\n", name));
             script.push_str(&format!(
                 "package_flash_partition \"{}\" \"{}\" \"/dev/block/by-name/{}_a\"\n",
-                flash_mode, entry_name, name
+                mode, entry_name, name
             ));
             script.push_str(&format!(
                 "package_flash_partition \"{}\" \"{}\" \"/dev/block/by-name/{}_b\"\n",
-                flash_mode, entry_name, name
+                mode, entry_name, name
             ));
         }
-        done_steps += 1;
         script.push_str(&format!(
             "set_progress \"{:.2}\"\n",
-            0.1 + 0.85 * (done_steps as f32 / total_steps)
+            0.1 + 0.85 * ((idx + 1) as f32 / total_steps)
         ));
     }
 
     if !logical_list.is_empty() {
-        script.push_str("ui_print \"Updating dynamic partitions...\"\n");
-        script.push_str("update_dynamic_partitions \"dynamic_partitions_op_list\"\n");
-        for (name, _, _) in &logical_list {
-            let (entry_name, _) = &packed_files[name];
-            script.push_str(&format!("ui_print \"Flashing {}...\"\n", name));
-            script.push_str(&format!(
-                "package_flash_partition \"{}\" \"{}\" \"/dev/block/mapper/{}${{SLOT}}\"\n",
-                flash_mode, entry_name, name
-            ));
-            done_steps += 1;
-            script.push_str(&format!(
-                "set_progress \"{:.2}\"\n",
-                0.1 + 0.85 * (done_steps as f32 / total_steps)
-            ));
-        }
         script.push_str("remap_dynamic_partitions \"dynamic_partitions_op_list\"\n");
     }
 
     match cfg.vbmeta.to_ascii_lowercase().as_str() {
-        "disable" => {
-            script.push_str("ui_print \"Disabling AVB verity and verification...\"\n");
-            script.push_str("avb_disable\n");
-        }
-        "enable" => {
-            script.push_str("ui_print \"Enabling AVB verity and verification...\"\n");
-            script.push_str("avb_enable\n");
-        }
+        "disable" => script.push_str("avb_disable\n"),
+        "enable" => script.push_str("avb_enable\n"),
         _ => {}
     }
 
     script.push_str("sync\n");
     script.push_str("set_progress \"1.00\"\n");
-    script.push_str("ui_print \"Flash completed.\"\n");
+    script.push_str("ui_print \"\"\n");
+    script.push_str("ui_print \"========================================\"\n");
+    script.push_str(&format!(
+        "ui_print \"{}\"\n",
+        center_line("ROM Flashing Completed", 40)
+    ));
+    script.push_str("ui_print \"========================================\"\n");
 
     let out_path = resolve_output_path(cfg);
     if let Some(parent) = out_path.parent()
@@ -539,20 +559,15 @@ pub fn build_flashable(cfg: &BuildConfig) -> Result<PathBuf> {
         )?;
     }
 
-    let img_method = if cfg.zst_level == 0 && cfg.zip_level > 0 {
-        CompressionMethod::Deflated
-    } else {
-        CompressionMethod::Stored
-    };
-    let img_level = if img_method == CompressionMethod::Deflated {
-        Some(cfg.zip_level as i64)
-    } else {
-        None
-    };
-
     for (entry_name, src_path) in packed_files.values() {
-        write_zip_file(&mut zip, entry_name, src_path, img_method, img_level, 0o644)?;
-        if cfg.zst_level > 0 {
+        let is_zst = entry_name.ends_with(".zst");
+        let (method, level) = if !is_zst && cfg.zip_level > 0 {
+            (CompressionMethod::Deflated, Some(cfg.zip_level as i64))
+        } else {
+            (CompressionMethod::Stored, None)
+        };
+        write_zip_file(&mut zip, entry_name, src_path, method, level, 0o644)?;
+        if is_zst {
             let _ = fs::remove_file(src_path);
         }
     }
@@ -618,6 +633,7 @@ mod tests {
             device: "Infinix GT 20 Pro".into(),
             codename: "X6871".into(),
             version: "16.3.0.155SP22(IN009PF001AZ)".into(),
+            maintainer: "Mehraan".into(),
             zst_level: 3,
             zip_level: 0,
             vbmeta: "skip".into(),
@@ -626,7 +642,7 @@ mod tests {
         let built = build_flashable(&cfg).unwrap();
         assert_eq!(
             built.file_name().unwrap().to_str().unwrap(),
-            "X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+            "X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
         );
 
         let mut z = ZipArchive::new(File::open(&built).unwrap()).unwrap();
@@ -634,23 +650,35 @@ mod tests {
             .map(|i| z.by_index(i).unwrap().name().to_string())
             .collect();
         assert!(!names.iter().any(|n| n.starts_with("firmware/") || n.starts_with("images/")));
-        assert!(names.contains(&"boot.img.zst".to_string()));
-        assert!(names.contains(&"vbmeta.img.zst".to_string()));
+        assert!(names.contains(&"boot.img".to_string()));
+        assert!(names.contains(&"vbmeta.img".to_string()));
         assert!(names.contains(&"logo.img.zst".to_string()));
         assert!(names.contains(&"system.img.zst".to_string()));
         assert!(names.contains(&"tr_product.img.zst".to_string()));
-        assert!(!names.iter().any(|n| n.contains("userdata")));
+        assert!(names.contains(&"userdata.img.zst".to_string()));
 
         let mut script = String::new();
         z.by_name("META-INF/com/google/android/updater-script")
             .unwrap()
             .read_to_string(&mut script)
             .unwrap();
-        assert!(script.contains("package_flash_partition \"0\" \"boot.img.zst\" \"/dev/block/by-name/boot_a\""));
-        assert!(script.contains("package_flash_partition \"0\" \"boot.img.zst\" \"/dev/block/by-name/boot_b\""));
+        assert!(script.contains("Flashing Script By Mehraan"));
+        assert!(script.contains("Flashing Images on The Device"));
+        assert!(script.contains("ROM Flashing Completed"));
+        assert!(script.contains("Active Slot : ${SLOT_NAME}"));
+        assert!(script.contains("package_flash_partition \"3\" \"boot.img\" \"/dev/block/by-name/boot_a\""));
+        assert!(script.contains("package_flash_partition \"3\" \"boot.img\" \"/dev/block/by-name/boot_b\""));
         assert!(script.contains("package_flash_partition \"0\" \"logo.img.zst\" \"/dev/block/by-name/logo_a\""));
         assert!(script.contains("package_flash_partition \"0\" \"logo.img.zst\" \"/dev/block/by-name/logo_b\""));
         assert!(script.contains("package_flash_partition \"0\" \"system.img.zst\" \"/dev/block/mapper/system${SLOT}\""));
+        assert!(script.contains("package_flash_partition \"0\" \"userdata.img.zst\" \"/dev/block/by-name/userdata\""));
+        let p_boot = script.find("Flashing boot to both slots...").unwrap();
+        let p_logo = script.find("Flashing logo to both slots...").unwrap();
+        let p_sys = script.find("Flashing system...").unwrap();
+        let p_tr = script.find("Flashing tr_product...").unwrap();
+        let p_user = script.find("Flashing userdata...").unwrap();
+        let p_vb = script.find("Flashing vbmeta to both slots...").unwrap();
+        assert!(p_boot < p_logo && p_logo < p_sys && p_sys < p_tr && p_tr < p_user && p_user < p_vb);
     }
 
     #[test]
@@ -666,6 +694,7 @@ mod tests {
             device: "Test".into(),
             codename: "X6871".into(),
             version: "1.0".into(),
+            maintainer: "Mehraan".into(),
             zst_level: 0,
             zip_level: 6,
             vbmeta: "disable".into(),

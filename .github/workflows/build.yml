@@ -19,6 +19,11 @@ on:
         description: Firmware version
         required: true
         type: string
+      maintainer:
+        description: Maintainer name
+        required: false
+        default: 'Mehraan'
+        type: string
       zst_level:
         description: ZSTD compression level (0 = raw, 1-22 = ZSTD)
         required: false
@@ -98,6 +103,7 @@ jobs:
             --device "${{ inputs.device }}" \
             --codename "${{ inputs.codename }}" \
             --version "${{ inputs.version }}" \
+            --maintainer "${{ inputs.maintainer }}" \
             --zst-level "${{ inputs.zst_level }}" \
             --zip-level "${{ inputs.zip_level }}" \
             --vbmeta "${{ inputs.vbmeta }}" | tail -n 1)
