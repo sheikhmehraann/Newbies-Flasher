@@ -394,7 +394,34 @@ pub fn run_program(program: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn set_avb(archive: &mut ZipArchive<File>, enable: bool, ui: &mut RecoveryUi) -> Result<()> {
+fn is_usable_avbctl(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let Ok(out) = Command::new(path).arg("--help").output() else {
+        return false;
+    };
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if combined.contains("CANNOT LINK EXECUTABLE")
+        || combined.contains("cannot locate symbol")
+    {
+        return false;
+    }
+    out.status.success() || combined.contains("disable-verity")
+}
+
+fn resolve_avbctl(archive: &mut ZipArchive<File>) -> Result<Option<PathBuf>> {
+    for cand in ["/system/bin/avbctl", "/sbin/avbctl", "/vendor/bin/avbctl"] {
+        let p = Path::new(cand);
+        if is_usable_avbctl(p) {
+            return Ok(Some(p.to_path_buf()));
+        }
+    }
+
     let avbctl = Path::new("/tmp/avbctl");
     if !avbctl.exists() {
         if let Ok(mut entry) = archive.by_name("META-INF/bin/avbctl") {
@@ -403,10 +430,17 @@ pub fn set_avb(archive: &mut ZipArchive<File>, enable: bool, ui: &mut RecoveryUi
             out.flush()?;
             fs::set_permissions(avbctl, fs::Permissions::from_mode(0o755))?;
         } else {
-            ui.print("Warning: avbctl not packaged, skipping AVB step");
-            return Ok(());
+            return Ok(None);
         }
     }
+    Ok(Some(avbctl.to_path_buf()))
+}
+
+pub fn set_avb(archive: &mut ZipArchive<File>, enable: bool, ui: &mut RecoveryUi) -> Result<()> {
+    let Some(avbctl) = resolve_avbctl(archive)? else {
+        ui.print("Warning: avbctl not packaged, skipping AVB step");
+        return Ok(());
+    };
 
     let ops = if enable {
         ["enable-verity", "enable-verification"]
@@ -414,7 +448,7 @@ pub fn set_avb(archive: &mut ZipArchive<File>, enable: bool, ui: &mut RecoveryUi
         ["disable-verity", "disable-verification"]
     };
     for op in ops {
-        let status = Command::new(avbctl).args(["--force", op]).status();
+        let status = Command::new(&avbctl).args(["--force", op]).status();
         match status {
             Ok(s) if s.success() => {}
             _ => ui.print(&format!("Warning: avbctl {} did not succeed", op)),
