@@ -41,6 +41,9 @@ pub fn resolve(raw_url: &str) -> Result<DownloadTarget> {
         if resp.status != "ok" {
             bail!("GoFile contents error: {}", resp.status);
         }
+        if resp.data["type"].as_str() == Some("file") {
+            consider_file(&resp.data, &mut best, "ota.zip");
+        }
         if let Some(children) = resp.data["children"].as_object() {
             for (_, child) in children {
                 let kind = child["type"].as_str().unwrap_or("");
@@ -49,12 +52,7 @@ pub fn resolve(raw_url: &str) -> Result<DownloadTarget> {
                         stack.push(id.to_string());
                     }
                 } else if kind == "file" {
-                    let size = child["size"].as_u64().unwrap_or(0);
-                    let link = child["link"].as_str().unwrap_or("").to_string();
-                    let name = child["name"].as_str().unwrap_or("ota.zip").to_string();
-                    if !link.is_empty() && best.as_ref().is_none_or(|b| size > b.0) {
-                        best = Some((size, link, name));
-                    }
+                    consider_file(child, &mut best, "ota.zip");
                 }
             }
         }
@@ -67,4 +65,13 @@ pub fn resolve(raw_url: &str) -> Result<DownloadTarget> {
         headers: vec![("Cookie".to_string(), format!("accountToken={}", token))],
         user_agent: None,
     })
+}
+
+fn consider_file(item: &Value, best: &mut Option<(u64, String, String)>, default_name: &str) {
+    let size = item["size"].as_u64().unwrap_or(0);
+    let link = item["link"].as_str().unwrap_or("").to_string();
+    let name = item["name"].as_str().unwrap_or(default_name).to_string();
+    if !link.is_empty() && best.as_ref().is_none_or(|b| size > b.0) {
+        *best = Some((size, link, name));
+    }
 }
